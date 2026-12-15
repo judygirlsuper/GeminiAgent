@@ -342,6 +342,7 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
             diagnostic_log_dir=self.tmp / "empty_logs",
             chatinfo_cache_root=self.tmp / "empty_cache",
             app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
             poll_interval_sec=0.05,
             ax_fallback_poll_sec=0.08,
             stop_timeout_sec=3.0,

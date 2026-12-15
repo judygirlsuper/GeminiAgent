@@ -10,7 +10,7 @@ import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from gemini_agent.config import atomic_write_bytes, atomic_write_json, canonical_path, ensure_private_dir
 
@@ -19,6 +19,73 @@ REQUIRED_QUALITY_SECTIONS = ("结果", "改动", "验证", "没做完", "要我�
 DEFAULT_MAX_RESULT_BYTES = 10 * 1024 * 1024  # 10 MiB
 DEFAULT_MAX_PATCH_BYTES = 64 * 1024 * 1024  # 64 MiB
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_MENTION_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,63}$")
+_EXPLICIT_AT_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9_-]{1,63})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])")
+# 常见编程语言装饰器与文档标注，避免从代码片段/技术讨论中误当成 Gemini.app @tool 提及
+_CODE_DECORATOR_STOPWORDS = frozenset(
+    {
+        "dataclass",
+        "property",
+        "staticmethod",
+        "classmethod",
+        "abstractmethod",
+        "override",
+        "final",
+        "overload",
+        "cached_property",
+        "lru_cache",
+        "contextmanager",
+        "asynccontextmanager",
+        "wraps",
+        "pytest",
+        "mock",
+        "patch",
+        "fixture",
+        "parametrize",
+        "param",
+        "params",
+        "return",
+        "returns",
+        "raises",
+        "type",
+        "typedef",
+        "deprecated",
+        "todo",
+        "fixme",
+        "note",
+        "see",
+        "author",
+        "since",
+        "version",
+        "ts-ignore",
+        "ts-expect-error",
+        "ts-nocheck",
+        "eslint-disable",
+        "app",
+        "router",
+        "get",
+        "post",
+        "put",
+        "delete",
+        "component",
+        "injectable",
+        "main",
+        "objc",
+        "available",
+        "discardableresult",
+        "escaping",
+        "autoclosure",
+        "mainactor",
+        "sendable",
+        "published",
+        "state",
+        "binding",
+        "observedobject",
+        "environment",
+        "environmentobject",
+        "viewbuilder",
+    }
+)
 
 
 class UnsafePathError(ValueError):
@@ -332,6 +399,66 @@ def expected_done_marker(task_id: str, attempt_id: str) -> str:
     return f"DONE:{task_id}:{attempt_id}"
 
 
+def extract_prompt_mentions(
+    brief_text: str,
+    *,
+    known_custom_mcps: Sequence[str] = (),
+    explicit_mentions: Sequence[str] = (),
+    max_mentions: int = 8,
+) -> list[str]:
+    """从任务书提取需要透传到 Gemini.app 输入框短指针的 `@<tool/mcp>` 提及名。
+
+    设计原因：Gemini.app 仅在聊天消息正文包含 `@<name>` 时按需将该自定义本地 MCP / 工具注入当前会话的
+    deferred tools；外置 brief.md 文件中的提及不会被客户端前置解析。
+    - 自动识别任务书中显式 `@name`（严格排除邮箱、版本后缀、scoped 包名与常见代码装饰器）；
+    - 自动识别本机已注册自定义本地 MCP 展示名（即便任务书中未加 `@` 前缀，如 ``my-custom-mcp``）；
+    - 去重保序，最多返回 max_mentions 个合法名称。
+    """
+    canonical_map: dict[str, str] = {}
+    valid_customs: list[str] = []
+    for raw in known_custom_mcps:
+        cleaned = str(raw or "").strip().lstrip("@")
+        if len(cleaned) >= 3 and _SAFE_MENTION_NAME_RE.match(cleaned):
+            low = cleaned.lower()
+            if low not in canonical_map:
+                canonical_map[low] = cleaned
+                valid_customs.append(cleaned)
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        if len(out) >= max_mentions:
+            return
+        cleaned = str(name or "").strip().lstrip("@")
+        if not _SAFE_MENTION_NAME_RE.match(cleaned):
+            return
+        low = cleaned.lower()
+        if low in seen:
+            return
+        seen.add(low)
+        out.append(canonical_map.get(low, cleaned))
+
+    for raw in explicit_mentions:
+        _add(raw)
+
+    text = str(brief_text or "")
+    if text:
+        for m in _EXPLICIT_AT_MENTION_RE.finditer(text):
+            tok = m.group(1)
+            low = tok.lower()
+            if low not in canonical_map and low in _CODE_DECORATOR_STOPWORDS:
+                continue
+            _add(tok)
+        for name in valid_customs:
+            if name.lower() in seen:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", text, flags=re.IGNORECASE):
+                _add(name)
+
+    return out
+
+
 def build_dispatch_prompt(
     *,
     bundle: IpcBundle,
@@ -339,8 +466,10 @@ def build_dispatch_prompt(
     task_id: str,
     attempt_id: str,
     is_followup: bool = False,
+    mentions: Sequence[str] = (),
+    enable_quality_gate: bool = False,
 ) -> str:
-    """统一路径模型的提示词构造（新派/追问走同一契约，明确要求带身份的结束标记）。"""
+    """统一路径模型的提示词构造（新派/追问走同一契约，明确要求带身份的结束标记与按需 @mention 透传）。"""
     marker = expected_done_marker(task_id, attempt_id)
     work_abs = canonical_path(work_dir)
     brief_rel = f"{bundle.rel_attempt_dir}/brief.md"
@@ -351,9 +480,28 @@ def build_dispatch_prompt(
     else:
         header = "【独立新任务】忽略此前历史消息，仅按本次任务书执行。"
         isolation_note = ""
+
+    cleaned_mentions: list[str] = []
+    seen_m: set[str] = set()
+    for raw in mentions:
+        tok = str(raw or "").strip().lstrip("@")
+        if _SAFE_MENTION_NAME_RE.match(tok) and tok.lower() not in seen_m:
+            seen_m.add(tok.lower())
+            cleaned_mentions.append(tok)
+    mention_prefix = (" ".join(f"@{m}" for m in cleaned_mentions) + " ") if cleaned_mentions else ""
+
+    quality_note = ""
+    if enable_quality_gate:
+        sections_str = "、".join(f"## {sec}" for sec in REQUIRED_QUALITY_SECTIONS)
+        quality_note = (
+            f"本次已开启质量门禁，请在 {result_rel} 首行标注规范状态（如「状态：完成」或「状态：部分完成」），"
+            f"并包含以下五个章节：{sections_str}。"
+        )
+
     return (
-        f"{header}本次工作目录是 {bundle.rel_work_dir}（绝对路径 {work_abs}），请仅在该工作目录及任务交接目录内读写。"
+        f"{mention_prefix}{header}本次工作目录是 {bundle.rel_work_dir}（绝对路径 {work_abs}），请仅在该工作目录及任务交接目录内读写。"
         f"请读取 {brief_rel} 执行任务，将完整结果写入 {result_rel}（请写实际文件，勿创建软链接）；"
+        f"{quality_note}"
         f"全部完成后在 {result_rel} 最后一行单独写入结束标记：{marker}（未全部完成前请勿写入该标记）。"
         f"写入结束标记后，请在对话回复中仅用一句话简短确认已完成，勿在聊天框复述报告全文或继续执行额外操作。"
         f"{isolation_note}"

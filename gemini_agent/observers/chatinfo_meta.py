@@ -196,3 +196,50 @@ def inspect_app_settings_readonly(settings_store: Path) -> dict[str, Any]:
             }
     except Exception as exc:
         return {"status": "unknown", "reason": str(exc)}
+
+
+def inspect_local_mcp_servers_readonly(store_path: Path) -> dict[str, Any]:
+    """只读读取 Gemini.app 的 custom-local-mcp-servers.store，仅提取展示名（ZNAME）与内置标记（ZISBUNDLED），
+    严禁读取命令、参数、环境变量或任何凭据列；文件缺失或结构变更时安全降级返回空列表。
+    """
+    try:
+        if not store_path.is_file():
+            return {"status": "unknown", "custom_names": [], "bundled_names": [], "reason": "local_mcp_store_not_found"}
+        with _open_snapshot_readonly(store_path) as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='ZPERSISTENTCUSTOMLOCALMCPSERVER'"
+            ).fetchone()
+            if tbl is None:
+                return {"status": "unknown", "custom_names": [], "bundled_names": [], "reason": "table_missing"}
+            rows = conn.execute(
+                """
+                SELECT ZNAME, ZISBUNDLED
+                FROM ZPERSISTENTCUSTOMLOCALMCPSERVER
+                ORDER BY Z_PK ASC
+                """
+            ).fetchall()
+            custom_names: list[str] = []
+            bundled_names: list[str] = []
+            seen_custom: set[str] = set()
+            seen_bundled: set[str] = set()
+            for r in rows:
+                name = str(r["ZNAME"] or "").strip()
+                if not name:
+                    continue
+                is_bundled = int(r["ZISBUNDLED"] or 0) == 1
+                key = name.lower()
+                if is_bundled:
+                    if key not in seen_bundled:
+                        seen_bundled.add(key)
+                        bundled_names.append(name)
+                else:
+                    if key not in seen_custom:
+                        seen_custom.add(key)
+                        custom_names.append(name)
+            return {
+                "status": "observed",
+                "custom_names": custom_names,
+                "bundled_names": bundled_names,
+            }
+    except Exception as exc:
+        return {"status": "unknown", "custom_names": [], "bundled_names": [], "reason": str(exc)}

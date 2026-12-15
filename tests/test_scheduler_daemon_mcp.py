@@ -72,7 +72,18 @@ class FakeAXClient:
         skip_post_wait: bool = False,
         timeout_sec: Optional[float] = None,
     ) -> tuple[int, dict[str, Any]]:
-        self.calls.append(("send", {"conv_id": conv_id, "policy": policy.value, "expected_account": expected_account, "prompt_len": len(prompt)}))
+        self.calls.append(
+            (
+                "send",
+                {
+                    "conv_id": conv_id,
+                    "policy": policy.value,
+                    "expected_account": expected_account,
+                    "prompt_len": len(prompt),
+                    "prompt": prompt,
+                },
+            )
+        )
         assert policy == RunPolicy.STRICT_BACKGROUND, "正常发送必须严格为 strict-background"
         self._completed_convs.discard(conv_id)
 
@@ -239,6 +250,7 @@ class TestSchedulerDaemonMcp(unittest.IsolatedAsyncioTestCase):
             diagnostic_log_dir=self.tmp / "empty_logs",
             chatinfo_cache_root=self.tmp / "empty_cache",
             app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
             poll_interval_sec=0.05,
             ax_fallback_poll_sec=0.1,
             stop_timeout_sec=5.0,
@@ -443,6 +455,59 @@ class TestSchedulerDaemonMcp(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gemini-agent", toml_path.read_text(encoding="utf-8"))
         self.assertIn('model = "gpt-6.3-astra"', toml_path.read_text(encoding="utf-8"))
         self.assertNotIn("gemini-agent", json.loads(bad_json.read_text(encoding="utf-8"))["mcpServers"])
+
+    async def test_custom_local_mcp_auto_propagated_to_dispatch_prompt_and_doctor(self) -> None:
+        import sqlite3
+
+        mcp_store = self.tmp / "custom-local-mcp-servers.store"
+        conn = sqlite3.connect(str(mcp_store))
+        conn.execute("CREATE TABLE ZPERSISTENTCUSTOMLOCALMCPSERVER (Z_PK INTEGER PRIMARY KEY, ZISBUNDLED INTEGER, ZNAME VARCHAR)")
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (1, 0, 'sample-ssh-mcp')")
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (2, 1, 'BundledTool')")
+        conn.commit()
+        conn.close()
+        self.cfg.local_mcp_store = mcp_store
+
+        doc = await self.scheduler.doctor()
+        self.assertEqual(doc["observers"]["local_mcp_servers"]["status"], "observed")
+        self.assertEqual(doc["observers"]["local_mcp_servers"]["custom_names"], ["sample-ssh-mcp"])
+
+        cid = "sidebar.conversation.c_eeeeeeee55555555"
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id=cid,
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+        )
+        # 故意在任务书中仅写裸名称 sample-ssh-mcp（不加 @）并开启 quality_gate
+        sub = await self.client.call(
+            "submit",
+            {
+                "project_dir": str(self.proj),
+                "brief_text": "请使用 sample-ssh-mcp 连接到目标主机检查日志。",
+                "caller_id": "agentA",
+                "enable_quality_gate": True,
+            },
+            auto_start=False,
+        )
+        self.assertTrue(sub["ok"])
+        tid = sub["task_id"]
+        waited = await self.client.call("wait_task", {"task_id": tid, "caller_id": "agentA"}, auto_start=False)
+        # 开启 quality_gate 且 FakeAXClient 仅写入简短结果时，协议已交付但质量门禁生效降级为 PARTIAL
+        self.assertEqual(waited["task"]["state"], TaskState.PARTIAL.value)
+        self.assertTrue(waited["task"]["protocol_delivered"])
+        self.assertFalse(waited["task"]["quality_passed"])
+
+        send_calls = [c[1] for c in self.fake_ax.calls if c[0] == "send"]
+        self.assertEqual(len(send_calls), 1)
+        sent_prompt = send_calls[0]["prompt"]
+        self.assertTrue(sent_prompt.startswith("@sample-ssh-mcp 【独立新任务】"), sent_prompt)
+        self.assertIn("本次已开启质量门禁", sent_prompt)
+
+        evs = self.scheduler.store.list_events(tid, limit=50)
+        pre_evs = [e for e in evs if e.get("event_type") == "pre_dispatch_meta"]
+        self.assertEqual(len(pre_evs), 1)
+        self.assertEqual(pre_evs[0]["detail"]["prompt_mentions"], ["sample-ssh-mcp"])
 
 
 if __name__ == "__main__":

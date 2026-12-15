@@ -12,6 +12,7 @@ from gemini_agent.observers.chatinfo_meta import (
     ChatInfoMetaObserver,
     coredata_ts_to_unix,
     inspect_app_settings_readonly,
+    inspect_local_mcp_servers_readonly,
 )
 from gemini_agent.observers.diagnostic_log import DiagnosticLogObserver
 
@@ -108,6 +109,36 @@ class TestObservers(unittest.TestCase):
         self.assertEqual(res["status"], "observed")
         self.assertTrue(res["prevent_sleep_during_tasks"])
         self.assertEqual(res["enable_advanced_backups"], "unknown_multi_row")
+
+    def test_local_mcp_servers_readonly_filters_bundled_and_missing(self) -> None:
+        # 缺失文件安全降级
+        missing = inspect_local_mcp_servers_readonly(self.tmp / "nonexistent-mcp.store")
+        self.assertEqual(missing["status"], "unknown")
+        self.assertEqual(missing["custom_names"], [])
+        self.assertEqual(missing["bundled_names"], [])
+
+        # 构造模拟 custom-local-mcp-servers.store（含敏感列但绝不返回，仅提取 ZNAME 与 ZISBUNDLED）
+        store = self.tmp / "custom-local-mcp-servers.store"
+        conn = sqlite3.connect(str(store))
+        conn.execute(
+            "CREATE TABLE ZPERSISTENTCUSTOMLOCALMCPSERVER "
+            "(Z_PK INTEGER PRIMARY KEY, ZISBUNDLED INTEGER, ZNAME VARCHAR, ZCOMMAND VARCHAR, ZENVIRONMENTVARIABLES BLOB)"
+        )
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (1, 1, 'BuiltInCalendar', '/usr/bin/cal', X'CAFE')")
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (2, 0, 'sample-ssh-mcp', '/usr/bin/ssh-mcp', X'BEEF')")
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (3, 0, 'SAMPLE-SSH-MCP', '/usr/bin/dup', X'0000')")
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (4, 0, 'demo-tools-mcp', '/usr/bin/demo', X'1111')")
+        conn.execute("INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (5, 0, '   ', '/usr/bin/empty', NULL)")
+        conn.commit()
+        conn.close()
+
+        obs = inspect_local_mcp_servers_readonly(store)
+        self.assertEqual(obs["status"], "observed")
+        self.assertEqual(obs["custom_names"], ["sample-ssh-mcp", "demo-tools-mcp"])
+        self.assertEqual(obs["bundled_names"], ["BuiltInCalendar"])
+        # 确认绝不暴露任何命令或敏感列
+        self.assertNotIn("ZCOMMAND", str(obs))
+        self.assertNotIn("/usr/bin/ssh-mcp", str(obs))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ DEFAULT_GEMINI_APP_PATH = Path("/Applications/Gemini.app")
 DEFAULT_DIAGNOSTIC_LOG_DIR = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
 DEFAULT_CHATINFO_CACHE_ROOT = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
 DEFAULT_APP_SETTINGS_STORE = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "Data" / "app-settings.store"
+DEFAULT_LOCAL_MCP_STORE = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "Data" / "custom-local-mcp-servers.store"
 DEFAULT_ACCOUNT_CONFIG_PATH = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "account_config"
 DEFAULT_PLIST_PATH = Path.home() / "Library" / "Preferences" / "com.google.GeminiMacOS.plist"
 
@@ -177,6 +178,7 @@ class AgentConfig:
     diagnostic_log_dir: Path = DEFAULT_DIAGNOSTIC_LOG_DIR
     chatinfo_cache_root: Path = DEFAULT_CHATINFO_CACHE_ROOT
     app_settings_store: Path = DEFAULT_APP_SETTINGS_STORE
+    local_mcp_store: Path = DEFAULT_LOCAL_MCP_STORE
     account_config_path: Path = DEFAULT_ACCOUNT_CONFIG_PATH
     plist_path: Path = DEFAULT_PLIST_PATH
     poll_interval_sec: float = 1.5
@@ -226,6 +228,7 @@ class AgentConfig:
         diag_dir_raw = os.environ.get("GEMINI_AGENT_DIAGNOSTIC_LOG_DIR", "").strip()
         cache_root_raw = os.environ.get("GEMINI_AGENT_CHATINFO_CACHE_ROOT", "").strip()
         settings_raw = os.environ.get("GEMINI_AGENT_APP_SETTINGS_STORE", "").strip()
+        local_mcp_raw = os.environ.get("GEMINI_AGENT_LOCAL_MCP_STORE", "").strip()
         poll_raw = os.environ.get("GEMINI_AGENT_POLL_INTERVAL_SEC", "").strip()
         ax_poll_raw = os.environ.get("GEMINI_AGENT_AX_FALLBACK_POLL_SEC", "").strip()
         post_idle_raw = os.environ.get("GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC", "").strip()
@@ -248,6 +251,7 @@ class AgentConfig:
             diagnostic_log_dir=Path(canonical_path(diag_dir_raw)) if diag_dir_raw else DEFAULT_DIAGNOSTIC_LOG_DIR,
             chatinfo_cache_root=Path(canonical_path(cache_root_raw)) if cache_root_raw else DEFAULT_CHATINFO_CACHE_ROOT,
             app_settings_store=Path(canonical_path(settings_raw)) if settings_raw else DEFAULT_APP_SETTINGS_STORE,
+            local_mcp_store=Path(canonical_path(local_mcp_raw)) if local_mcp_raw else DEFAULT_LOCAL_MCP_STORE,
             poll_interval_sec=_f(poll_raw, 1.5, 0.05),
             ax_fallback_poll_sec=_f(ax_poll_raw, 20.0, 0.2),
             post_delivery_idle_wait_sec=_f(post_idle_raw, 60.0, 0.0, 180.0),

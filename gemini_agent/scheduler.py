@@ -21,7 +21,11 @@ from gemini_agent.models import (
     TaskState,
     ToolApprovalMode,
 )
-from gemini_agent.observers.chatinfo_meta import ChatInfoMetaObserver, inspect_app_settings_readonly
+from gemini_agent.observers.chatinfo_meta import (
+    ChatInfoMetaObserver,
+    inspect_app_settings_readonly,
+    inspect_local_mcp_servers_readonly,
+)
 from gemini_agent.observers.diagnostic_log import DiagnosticLogObserver
 from gemini_agent.protocol import (
     IpcBundle,
@@ -29,6 +33,7 @@ from gemini_agent.protocol import (
     build_dispatch_prompt,
     check_result_delivered,
     check_result_quality,
+    extract_prompt_mentions,
     freeze_immutable_snapshot,
     prepare_ipc_bundle,
     read_immutable_snapshot_page,
@@ -762,7 +767,18 @@ class TaskScheduler:
 
             # 2. 辅助诊断基线（只读，放在独立 IO 执行器中，失败静默降级，绝不阻塞事件循环）
             pre_meta = await self._run_io(self.chat_meta.capture_message_uuids, acct, cid)
-            self.store.append_event(tid, "pre_dispatch_meta", "chatinfo_meta", {"matched": pre_meta.get("matched", False)})
+            local_mcp_info = await self._run_io(inspect_local_mcp_servers_readonly, self.config.local_mcp_store)
+            known_custom_mcps = list(local_mcp_info.get("custom_names") or [])
+            prompt_mentions = extract_prompt_mentions(brief_text, known_custom_mcps=known_custom_mcps)
+            self.store.append_event(
+                tid,
+                "pre_dispatch_meta",
+                "chatinfo_meta",
+                {
+                    "matched": pre_meta.get("matched", False),
+                    "prompt_mentions": prompt_mentions,
+                },
+            )
 
             prompt = build_dispatch_prompt(
                 bundle=bundle,
@@ -770,6 +786,8 @@ class TaskScheduler:
                 task_id=tid,
                 attempt_id=task.attempt_id,
                 is_followup=is_followup,
+                mentions=prompt_mentions,
+                enable_quality_gate=enable_qgate,
             )
 
             # 3. 取得串行 AX 执行权并二次复核取消/租约/预算后，再执行严格后台发送（绝不取消后仍发、绝不盲重发！）
@@ -1775,6 +1793,7 @@ class TaskScheduler:
         )
         log_probe = await self._run_io(DiagnosticLogObserver(self.config.diagnostic_log_dir).prime_to_tail)
         settings_probe = await self._run_io(inspect_app_settings_readonly, self.config.app_settings_store)
+        local_mcp_probe = await self._run_io(inspect_local_mcp_servers_readonly, self.config.local_mcp_store)
         slots = [s.to_dict() for s in self.store.list_slots()]
         guardrail_snap = self.store.check_guardrails(self.config.guardrails).snapshot
         return {
@@ -1785,6 +1804,7 @@ class TaskScheduler:
                 "diagnostic_log": log_probe,
                 "chatinfo_meta": chat_meta_probe,
                 "app_settings": settings_probe,
+                "local_mcp_servers": local_mcp_probe,
             },
             "guardrails": guardrail_snap,
             "slots_count": len(slots),

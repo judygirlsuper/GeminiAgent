@@ -8,9 +8,11 @@ import unittest
 from pathlib import Path
 
 from gemini_agent.protocol import (
+    build_dispatch_prompt,
     check_result_delivered,
     check_result_quality,
     expected_done_marker,
+    extract_prompt_mentions,
     freeze_immutable_snapshot,
     prepare_ipc_bundle,
     read_immutable_snapshot_page,
@@ -173,6 +175,57 @@ class TestProtocolAndWorktree(unittest.TestCase):
         self.assertEqual((self.repo / "hello.txt").read_text(encoding="utf-8"), "line1\nchanged\n")
         self.assertEqual((self.repo / "bin.dat").read_bytes(), b"\x00\xFF\xFE\x03\x04")
         self.assertEqual((self.repo / "brand_new.py").read_text(encoding="utf-8"), "def added():\n    return 42\n")
+
+    def test_extract_prompt_mentions_and_dispatch_prompt_formatting(self) -> None:
+        known = ["sample-ssh-mcp", "demo-sync-mcp", "dataclass"]
+        brief = (
+            "请先用 sample-ssh-mcp 检查主机状态，再结合 @Gmail. 与 `@DEMO-SYNC-MCP` 汇总结果；\n"
+            "注意排除邮箱 dev@example.com、模型标记 model-v2@128k、scoped 包 @types/node、"
+            "属性链 @pytest.mark.parametrize 以及装饰器 @MainActor / @override，\n"
+            "但已注册的自定义 MCP 即使与停用词同名（@dataclass）也必须保留。\n"
+        )
+        mentions = extract_prompt_mentions(brief, known_custom_mcps=known)
+        # 显式 @mention 在前（并归一化到已注册自定义 MCP 的大小写），随后补齐裸出现的已知自定义 MCP
+        self.assertEqual(mentions, ["Gmail", "demo-sync-mcp", "dataclass", "sample-ssh-mcp"])
+
+        # 无关装饰器与邮箱全部忽略
+        noise_only = "联系 user@corp.io 使用 @types/node @property @MainActor @pytest.mark @v1.2"
+        self.assertEqual(extract_prompt_mentions(noise_only, known_custom_mcps=["sample-ssh-mcp"]), [])
+
+        bundle = prepare_ipc_bundle(
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.repo),
+            work_dir=str(self.repo),
+            task_id="task_m1",
+            attempt_id="att_m1",
+            brief_text=brief,
+            caller_id="c1",
+            isolation_mode="none",
+        )
+        # 无 mentions、无 quality_gate 时不加前缀也不加质量门禁提示
+        plain_prompt = build_dispatch_prompt(
+            bundle=bundle,
+            work_dir=str(self.repo),
+            task_id="task_m1",
+            attempt_id="att_m1",
+        )
+        self.assertTrue(plain_prompt.startswith("【独立新任务】"))
+        self.assertNotIn("本次已开启质量门禁", plain_prompt)
+
+        # 带 mentions + enable_quality_gate=True 时：@mention 前置于句首，并附带五章节规范说明
+        rich_prompt = build_dispatch_prompt(
+            bundle=bundle,
+            work_dir=str(self.repo),
+            task_id="task_m1",
+            attempt_id="att_m1",
+            mentions=["sample-ssh-mcp", "@Gmail", "sample-ssh-mcp", "bad/name"],
+            enable_quality_gate=True,
+        )
+        self.assertTrue(rich_prompt.startswith("@sample-ssh-mcp @Gmail 【独立新任务】"))
+        self.assertNotIn("bad/name", rich_prompt)
+        self.assertIn("本次已开启质量门禁", rich_prompt)
+        for sec in ("## 结果", "## 改动", "## 验证", "## 没做完", "## 要我接手"):
+            self.assertIn(sec, rich_prompt)
 
 
 if __name__ == "__main__":
