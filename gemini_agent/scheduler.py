@@ -1492,9 +1492,27 @@ class TaskScheduler:
             cid,
             policy=RunPolicy.STRICT_BACKGROUND,
             expected_account=acct,
-            wait_sec=min(10.0, max(2.0, self.config.stop_timeout_sec - 2.0)),
+            wait_sec=min(15.0, max(2.0, self.config.stop_timeout_sec - 3.0)),
         )
-        return rc == 0 and bool(data.get("stopped"))
+        ok = rc == 0 and bool(data.get("stopped"))
+        try:
+            self.store.append_event(
+                tid,
+                "stop_attempt",
+                "ax_helper",
+                {
+                    "rc": rc,
+                    "stopped": ok,
+                    "message": data.get("message"),
+                    "badge": data.get("badge"),
+                    "stop_button_state": data.get("stop_button_state"),
+                    "has_stop_button": data.get("has_stop_button"),
+                    "error": data.get("error"),
+                },
+            )
+        except Exception:
+            pass
+        return ok
 
     # ---------- 查询 / 分页 / 取消 / 维护 / 体检 ----------
 

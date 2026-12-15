@@ -162,7 +162,7 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
 | `GEMINI_AGENT_MAX_PER_HOUR` | `20` | Hourly soft task cap |
 | `GEMINI_AGENT_MAX_PER_DAY` | `80` | Daily soft task cap |
 | `GEMINI_AGENT_SLOT_MAX_TURNS` | `10` | Max turns per conversation slot before retirement |
-| `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `20.0` | Grace period after `DONE` for `Gemini.app` to finish streaming its final message |
+| `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `60.0` | Grace period after `DONE` for `Gemini.app` to finish streaming its final message |
 
 ---
 

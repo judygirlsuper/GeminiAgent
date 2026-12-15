@@ -182,8 +182,8 @@ class AgentConfig:
     poll_interval_sec: float = 1.5
     ax_fallback_poll_sec: float = 20.0
     helper_timeout_sec: float = 45.0
-    stop_timeout_sec: float = 12.0  # 大于 Swift 内部默认等待（10s），杜绝超时倒挂
-    post_delivery_idle_wait_sec: float = 20.0  # 收到 DONE 后等待 Gemini.app 自然结束最后一句流式收尾的宽限期
+    stop_timeout_sec: float = 18.0  # 大于 Swift 内部默认等待（15s），给 RemyGoal 远端停止同步留足余量
+    post_delivery_idle_wait_sec: float = 60.0  # 收到 DONE 后等待 Gemini.app 自然结束最后一句流式收尾的宽限期
 
     @property
     def db_path(self) -> Path:
@@ -250,7 +250,7 @@ class AgentConfig:
             app_settings_store=Path(canonical_path(settings_raw)) if settings_raw else DEFAULT_APP_SETTINGS_STORE,
             poll_interval_sec=_f(poll_raw, 1.5, 0.05),
             ax_fallback_poll_sec=_f(ax_poll_raw, 20.0, 0.2),
-            post_delivery_idle_wait_sec=_f(post_idle_raw, 20.0, 0.0, 120.0),
+            post_delivery_idle_wait_sec=_f(post_idle_raw, 60.0, 0.0, 180.0),
         )
 
 

@@ -758,7 +758,7 @@ func dispatchCommand() -> JSONResult {
                 )
             }
         }
-        let waitSec = Double(parseFlagValue("--wait-sec") ?? "") ?? 10.0
+        let waitSec = Double(parseFlagValue("--wait-sec") ?? "") ?? 15.0
         let appRes = resolveGeminiApp(policy: .strictBackground)
         guard let app = appRes.app else {
             return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
@@ -832,6 +832,8 @@ func dispatchCommand() -> JSONResult {
             }
         }
         var lastBadge: ConversationBadge = .unknown
+        var lastHasStop: Bool? = nil
+        var lastSidebarDesc: String? = nil
         var sawUncertain = false
         var stableStreak = 0
         let stoppedOk = waitUntil(timeoutSec: max(1.0, waitSec), intervalMs: 200) {
@@ -839,18 +841,22 @@ func dispatchCommand() -> JSONResult {
                   let cur = findSidebarConversationById(wNow, convId: convId),
                   isElementOrRowSelected(cur.element) else {
                 lastBadge = .unknown
+                lastHasStop = nil
                 sawUncertain = true
                 return true // 立即中止等待并判定失败，绝不允许后续侥幸放行！
             }
             lastBadge = cur.badge
+            lastSidebarDesc = cur.desc
             if cur.badge == .pendingSend || cur.badge == .unknown {
                 sawUncertain = true
                 return true
             }
             guard let hasStopNow = hasStopButtonStrict(wNow) else {
+                lastHasStop = nil
                 sawUncertain = true
                 return true
             }
+            lastHasStop = hasStopNow
             if !hasStopNow && isStableStoppedBadge(cur.badge) {
                 stableStreak += 1
                 return stableStreak >= 2
@@ -873,16 +879,23 @@ func dispatchCommand() -> JSONResult {
             }
         }
         let finalStopped = stoppedOk && !sawUncertain && stableStreak >= 2
+        let stopBtnStateOut: String = {
+            if let hs = lastHasStop { return hs ? "present" : "absent" }
+            return "uncertain"
+        }()
         return JSONResult(
             ok: finalStopped,
             code: finalStopped ? 0 : HelperExitCode.submissionUnknown.rawValue,
             policy: RunPolicy.strictBackground.rawValue,
             message: finalStopped ? "stopped_confirmed" : (sawUncertain ? "stop_uncertain_state" : "stop_timeout"),
-            error: finalStopped ? nil : "等待停止确认失败（最新徽标：\(lastBadge.rawValue)，uncertain=\(sawUncertain)），交由上层隔离",
+            error: finalStopped ? nil : "等待停止确认失败（最新徽标：\(lastBadge.rawValue)，stop_button=\(stopBtnStateOut)，uncertain=\(sawUncertain)），交由上层隔离",
             conv_id: convId,
             conv_found: true,
             badge: lastBadge.rawValue,
             pending_send: (lastBadge == .pendingSend),
+            has_stop_button: lastHasStop,
+            stop_button_state: stopBtnStateOut,
+            sidebar_desc: lastSidebarDesc,
             stopped: finalStopped,
             elapsed_ms: elapsedMs()
         )

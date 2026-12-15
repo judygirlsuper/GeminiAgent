@@ -355,6 +355,7 @@ def build_dispatch_prompt(
         f"{header}本次工作目录是 {bundle.rel_work_dir}（绝对路径 {work_abs}），请仅在该工作目录及任务交接目录内读写。"
         f"请读取 {brief_rel} 执行任务，将完整结果写入 {result_rel}（请写实际文件，勿创建软链接）；"
         f"全部完成后在 {result_rel} 最后一行单独写入结束标记：{marker}（未全部完成前请勿写入该标记）。"
+        f"写入结束标记后，请在对话回复中仅用一句话简短确认已完成，勿在聊天框复述报告全文或继续执行额外操作。"
         f"{isolation_note}"
     )
 

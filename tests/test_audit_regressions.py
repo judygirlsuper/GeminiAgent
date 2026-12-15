@@ -2207,6 +2207,75 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
             assert sl is not None
             self.assertEqual(sl.state, SlotState.AVAILABLE)
             self.assertEqual(sl.turns, 1)
+            # 确认默认配置已放宽宽限期与停止超时，且派发短指针明确抑制聊天框复述全文
+            from gemini_agent.protocol import build_dispatch_prompt
+
+            default_cfg = AgentConfig.load(self.tmp / "default_cfg_check")
+            self.assertEqual(default_cfg.post_delivery_idle_wait_sec, 60.0)
+            self.assertEqual(default_cfg.stop_timeout_sec, 18.0)
+            sample_bundle = prepare_ipc_bundle(
+                canonical_mount=str(self.mount),
+                canonical_project=str(self.proj),
+                work_dir=str(self.proj),
+                task_id="task_prompt_chk",
+                attempt_id="att_prompt_chk",
+                brief_text="check prompt",
+                caller_id="c1",
+                isolation_mode="none",
+            )
+            prompt_str = build_dispatch_prompt(
+                bundle=sample_bundle,
+                work_dir=str(self.proj),
+                task_id="task_prompt_chk",
+                attempt_id="att_prompt_chk",
+            )
+            self.assertIn("勿在聊天框复述报告全文", prompt_str)
+
+            # 确认触发 stop 失败时会落盘 stop_attempt 诊断事件（保留 message/badge/stop_button_state 等上下文）
+            cfg.post_delivery_idle_wait_sec = 0.0
+            fake_ax.conv_status = lambda *a, **kw: (  # type: ignore[method-assign]
+                0,
+                {
+                    "ok": True,
+                    "code": 0,
+                    "conv_found": True,
+                    "conv_selected": True,
+                    "badge": "inProgress",
+                    "in_progress": True,
+                    "has_stop_button": True,
+                    "stop_button_state": "present",
+                    "account_verified": True,
+                },
+            )
+            fake_ax.stop = lambda *a, **kw: (  # type: ignore[method-assign]
+                int(ExitCode.SUBMISSION_UNKNOWN),
+                {
+                    "ok": False,
+                    "code": int(ExitCode.SUBMISSION_UNKNOWN),
+                    "stopped": False,
+                    "message": "stop_timeout",
+                    "badge": "inProgress",
+                    "has_stop_button": False,
+                    "stop_button_state": "absent",
+                    "error": "等待停止确认失败",
+                },
+            )
+            sub_fail = await sched.submit_task(
+                project_dir=str(self.proj),
+                brief_text="stop detail audit event",
+                caller_id="c1",
+                timeout_sec=10.0,
+            )
+            self.assertTrue(sub_fail["ok"])
+            rec_fail = await sched.wait_task(sub_fail["task_id"], caller_id="c1")
+            assert rec_fail is not None
+            self.assertEqual(rec_fail.state, TaskState.PARTIAL)
+            evs = sched.store.list_events(sub_fail["task_id"], limit=50)
+            stop_evs = [e for e in evs if e.get("event_type") == "stop_attempt"]
+            self.assertEqual(len(stop_evs), 1)
+            self.assertEqual(stop_evs[0]["detail"]["message"], "stop_timeout")
+            self.assertEqual(stop_evs[0]["detail"]["badge"], "inProgress")
+            self.assertEqual(stop_evs[0]["detail"]["stop_button_state"], "absent")
         finally:
             await sched.shutdown()
 

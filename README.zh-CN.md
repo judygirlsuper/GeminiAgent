@@ -162,7 +162,7 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
 | `GEMINI_AGENT_MAX_PER_HOUR` | `20` | 每小时任务软上限 |
 | `GEMINI_AGENT_MAX_PER_DAY` | `80` | 每日任务软上限 |
 | `GEMINI_AGENT_SLOT_MAX_TURNS` | `10` | 单槽位最大复用轮次（满后退役） |
-| `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `20.0` | 收到 `DONE` 后等待客户端自然结束收尾输出的宽限期（秒） |
+| `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `60.0` | 收到 `DONE` 后等待客户端自然结束收尾输出的宽限期（秒） |
 
 ---
 
