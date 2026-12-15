@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+build/
+bin/gemini-agent-ax
+bin/gemini-agent-ax.sha256
+.DS_Store
+*.tmp
