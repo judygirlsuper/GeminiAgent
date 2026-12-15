@@ -1,0 +1,222 @@
+# GeminiAgent
+
+**[English](README.md) | [简体中文](README.zh-CN.md)**
+
+将 macOS 原生 `/Applications/Gemini.app`（任务模式）封装为 **严格零弹窗（`strict-background`）、独立本地守护进程托管、SQLite WAL 状态中枢、可选 Git Worktree 写隔离与异步并发 MCP Server** 的个人后台子代理引擎，可供 Antigravity、Claude Code、Codex、Cursor 等本机 AI 宿主直接调用。
+
+> **定位声明**：本项目仅供个人在自有 macOS 设备上合规辅助开发使用；零第三方 Python 依赖（兼容 macOS 自带 Python 3.9+），**不抓包、不反代、不读取或修改 `Gemini.app` 认证凭据与加密消息正文、绝不写入 `Gemini.app` 私有数据库**。
+
+---
+
+## 一、核心特性
+
+1. **严格零弹窗（`strict-background`）**
+   - 常规派发路径严禁自动启动/激活/置顶 `Gemini.app`、严禁打开文件夹菜单或 `NSOpenPanel`、严禁自动展开被折叠的侧边栏、严禁后台强杀应用、严禁覆盖输入框已有草稿。
+   - 项目专属槽位的首次创建仅通过显式维护命令 `prepare-pool` 执行。
+2. **独立本地守护进程（Supervisor Daemon）+ 异步并发 MCP**
+   - 通过私有状态目录内的 Unix Domain Socket（`daemon.sock`，权限 `0600`）对外服务，单进程串行化 AX 原生操作，彻底规避多进程 `flock` 竞态与信号自锁。
+   - 宿主（Antigravity / Claude Code / Codex / Cursor）断连、重启或 `--resume` 时，后台在途任务仍由守护进程托管收口；`setup-agent` 按宿主注入稳定 `GEMINI_AGENT_CALLER_ID`（如 `mcp_antigravity` / `mcp_claude`），跨宿主严格隔离且同宿主跨重启可读回历史快照。
+   - MCP 提供 9 个工具：`submit`、`submit_followup`、`get_task`、`get_result`、`cancel`、`capabilities`，以及兼容同步接口 `dispatch`、`followup`、`status`。
+3. **默认全人工确认 + 私有状态目录白名单**
+   - 所有项目默认 `manual` 工具确认模式（写文件、执行命令等操作需用户在 `Gemini.app` 中手动确认）。
+   - 仅当用户在私有状态目录（`0700` / `0600`）显式配置只读工具白名单且通过实时项目指纹核验时，才放行单次只读工具批准；严格拒绝任何“始终允许 / 允许整个会话”类按钮，且绝不信任仓库内策略文件。
+4. **同项目槽位复用 + 可选 Git Worktree 写隔离 + 外置安全 IPC**
+   - 槽位按 `(account_alias, conv_id)` 唯一绑定并维护单调递增 `lease_epoch` 租约代次；遇 `pendingSend`、`submission_unknown`、停止未确认或账号漂移时自动转入 `quarantined` 隔离态，杜绝盲目重发与串槽。
+   - 交付文件通过 `<mount>/.gemini-agent-ipc/<task_id>/<attempt_id>/` 交换，全链路采用 `dirfd + O_NOFOLLOW + dev:ino` 校验，结果完成后冻结为 SHA-256 校验的不可变快照支持分页读取。
+   - `--isolation worktree` 完整捕获修改、删除、未跟踪文件、二进制与 detached HEAD 新提交，导出可应用补丁并做完整性校验；任何异常优先保留工作树不删。
+5. **内置反刷量安全护栏**
+   - 默认参数：全局最大并发 `2`、最小派发间隔 `8s`、每小时软上限 `20` 次、每日软上限 `80` 次、连续同类失败 `3` 次自动熔断、单槽位最多复用 `10` 轮。
+
+---
+
+## 二、环境要求与配置步骤
+
+### 1. 前置要求
+- **系统**：macOS（已安装 Xcode Command Line Tools，具备 `swiftc` 与 `python3` ≥ 3.9）
+- **客户端**：已安装并登录 `/Applications/Gemini.app`（支持任务模式与本地文件夹关联）
+
+### 2. 编译原生 Swift AX 助手并自检
+```bash
+git clone https://github.com/judygirlsuper/GeminiAgent.git
+cd GeminiAgent
+
+# 编译原生 AX 助手到 bin/gemini-agent-ax 并运行纯内存自检（不触碰 Gemini.app UI）
+bash scripts/build_native.sh
+./bin/gemini-agent-ax self-test
+```
+
+### 3. 配置 macOS 辅助功能权限与目录授权
+1. **在 `Gemini.app` 中授权工作目录**：
+   - 打开 `Gemini.app`，将你的项目根目录（推荐授权公共工作父目录如 `~/Projects`，后续子项目可免重复授权）加入已关联文件夹列表；
+   - 保持 `Gemini.app` 主窗口处于后台打开且侧边栏可见。
+2. **授予 macOS 辅助功能（Accessibility）权限**：
+   - 打开 `系统设置 → 隐私与安全性 → 辅助功能`，开启运行 `gemini-agent` 的终端/宿主应用（如 Terminal / iTerm / Antigravity / Claude Code）。
+   - **排障提示**：若宿主由脚本或 `node` 启动器拉起，macOS TCC 可能校验其责任父进程（例如对应版本的 `node` 可执行文件），需一并开启后再运行体检验证。
+3. **运行纯只读体检**：
+   ```bash
+   python3 -m gemini_agent.cli doctor --json
+   ```
+   确认返回 `"ok": true`、`"trusted": true`、`"gemini_running": true`、`"sidebar_visible": true`、`"account_state": "resolved"`。
+
+### 4. 一键接入本机 AI 宿主 MCP
+`setup-agent` 采用原子写入与自动 `.bak` 备份，且拒绝覆盖损坏的配置文件：
+
+```bash
+# 先预览变更（不写磁盘）
+python3 -m gemini_agent.cli setup-agent --agent antigravity --dry-run --json
+
+# 按需接入单个或多个宿主（可选值：antigravity / claude / codex / cursor / all）
+python3 -m gemini_agent.cli setup-agent --agent antigravity --json
+python3 -m gemini_agent.cli setup-agent --agent claude --json
+
+# 如需卸载回滚
+python3 -m gemini_agent.cli setup-agent --agent claude --uninstall --json
+```
+
+写入后会为各宿主自动注入独立且稳定的 `GEMINI_AGENT_CALLER_ID`（如 `mcp_antigravity`、`mcp_claude`）。配置完成后，在对应宿主中重载 MCP 服务器（或重启会话）即可生效。
+
+### 5. 为项目预建后台专属槽位（每个项目首次执行一次）
+```bash
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json
+```
+> 正常后台派发（`strict-background`）绝不会弹出 `Gemini.app` 菜单；因此必须先对目标项目执行一次 `prepare-pool` 建立专属槽位。
+
+---
+
+## 三、使用方法
+
+### 1. CLI 常用命令速查
+```bash
+# 异步提交只读分析任务（立即返回 task_id）
+python3 -m gemini_agent.cli submit --dir ~/Projects/my-app \
+  --brief-text "仅只读梳理鉴权链路，严禁修改任何文件。" --json
+
+# 同步运行并开启 Git Worktree 写隔离（不改动主仓工作区）
+python3 -m gemini_agent.cli run --dir ~/Projects/my-app \
+  --brief-text "给 parser 模块补充边界单元测试。" \
+  --isolation worktree --timeout 15 --json
+
+# 查看任务进度 / 分页读取冻结快照（含可选 worktree 补丁）
+python3 -m gemini_agent.cli status --task-id <task_id> --json
+python3 -m gemini_agent.cli result --task-id <task_id> --include-patch --json
+
+# 取消在途任务
+python3 -m gemini_agent.cli cancel --task-id <task_id> --json
+
+# 查看槽位池状态 / 人工核实空闲后解除异常隔离
+python3 -m gemini_agent.cli pool-status --json
+python3 -m gemini_agent.cli pool-reset-quarantine --account <alias> --conv-id <conv_id> --json
+
+# 查看或重置反刷量护栏与熔断器
+python3 -m gemini_agent.cli guardrails status --json
+python3 -m gemini_agent.cli guardrails reset --json
+
+# 独立守护进程管理（CLI/MCP 会按需自动拉起，一般无需手动干预）
+python3 -m gemini_agent.cli daemon status --json
+python3 -m gemini_agent.cli daemon stop --json
+```
+
+### 2. MCP 工具速查（供 AI 宿主直接调用）
+
+| MCP 工具 | 用途 | 关键参数 |
+|---|---|---|
+| `submit` | **推荐**异步提交后台任务，立即返回 `task_id` | `dir`, `brief_text`, `isolation` (`none`/`worktree`), `timeout_minutes`, `reserve_minutes`, `allow_dirty_base`, `quality_gate` |
+| `submit_followup` | 异步在同项目已有会话（`conv_id`）中继续追问 | `conv_id`, `dir`, `text`, `timeout_minutes`, `reserve_minutes` |
+| `get_task` | 查询指定 `task_id` 的实时状态、等待审批工具名与审计事件 | `task_id` |
+| `get_result` | 分页读取终态不可变快照（可选附带 `worktree` 补丁） | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
+| `cancel` | 取消任务并尝试有序停止对应 `Gemini.app` 会话 | `task_id` |
+| `capabilities` | 纯只读环境体检、策略状态、护栏配额与观测器健康度 | 无 |
+| `dispatch` | 同步派发并等待终态返回结果（支持 `progressToken` 心跳） | `dir`, `brief_text`, `timeout`, `isolation` |
+| `followup` | 同步在已有会话追问并等待终态返回 | `conv_id`, `dir`, `text`, `timeout` |
+| `status` | 查看当前调用者的在跑或历史任务列表 | `all` |
+
+### 3. 在 Antigravity / Claude Code 中用自然语言调用
+重载 MCP 后，直接用自然语言即可驱动，例如：
+- **异步后台调研**：“用 `gemini-agent` 后台让本机 Gemini App 只读分析 `~/Projects/my-app` 的数据库查询瓶颈，先提交别等，你继续帮我改前端。”
+- **读取结果**：“查一下刚才那个 Gemini 后台任务跑完没，把结果总结给我。”
+- **隔离试写**：“用 `gemini-agent` 开 `worktree` 隔离，让本机 Gemini App 给 `src/auth/` 补单测，跑完导出补丁给我审查。”
+- **同会话追问**：“接着刚才那个 `conv_id` 追问它：如果改成异步队列，改动范围有多大？”
+
+> **进阶提效（可选）**：
+> - 可在宿主的全局 Skills 目录编写轻量引导规范（例如统一约束“默认异步 `submit`、只读 `isolation: none`、改代码 `isolation: worktree`”），Antigravity 与 Claude Code 可通过目录软链接共享同一份 `SKILL.md`。
+> - 在 Claude Code 中也可在 `~/.claude/agents/gemini-worker.md` 定义一个轻量模型子代理（仅白名单开放 9 个 `mcp__gemini-agent__*` 工具，托管等待走 `dispatch`/`followup`），用于在独立子上下文内消化长报告与大补丁。
+
+### 4. 按项目配置只读工具白名单（可选）
+默认所有项目均为 `manual`（全人工确认）。如确需对某个只读项目开启指定只读工具自动批准：
+```bash
+# 设置只读白名单（内置拦截 delete/rm/write/edit/shell/exec 等危险模式）
+python3 -m gemini_agent.cli policy set --project ~/Projects/my-app \
+  --mode allowlist --allow-tool read_file --allow-tool list_dir --json
+
+# 查看当前策略
+python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
+```
+
+### 5. 常用环境变量（按需覆盖默认值）
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `GEMINI_AGENT_STATE_DIR` | `~/Library/Application Support/gemini-agent/state` | 私有状态目录（DB、Socket、快照、策略） |
+| `GEMINI_AGENT_CALLER_ID` | CLI 默认 `cli` / MCP 由 `setup-agent` 注入 | 调用者隔离身份（严禁设为 `*`） |
+| `GEMINI_AGENT_MAX_CONCURRENT` | `2` | 全局最大并发任务数 |
+| `GEMINI_AGENT_MIN_DISPATCH_INTERVAL_SEC` | `8.0` | 两次派发的最小冷却间隔（秒） |
+| `GEMINI_AGENT_MAX_PER_HOUR` | `20` | 每小时任务软上限 |
+| `GEMINI_AGENT_MAX_PER_DAY` | `80` | 每日任务软上限 |
+| `GEMINI_AGENT_SLOT_MAX_TURNS` | `10` | 单槽位最大复用轮次（满后退役） |
+| `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `20.0` | 收到 `DONE` 后等待客户端自然结束收尾输出的宽限期（秒） |
+
+---
+
+## 四、推荐的使用场景（与不适用边界）
+
+### 推荐场景
+1. **双线并行打工**：主对话专注手头开发，把耗时 3～15 分钟的代码梳理、日志排查或性能分析异步丢给本机 `Gemini.app` 纯后台跑，零弹窗不抢焦点。
+2. **大仓库只读摸底（保护主上下文）**：让 `Gemini.app` 在独立上下文里通读成百上千个源码文件，仅将精炼报告通过 `result.md` 不可变快照回传主对话。
+3. **独立第二意见 / 交叉代码审计**：主 AI 完成复杂重构或安全敏感改动后，用独立视角做只读 Code Review，避免同上下文自审盲区。
+4. **Git Worktree 隔离试写与方案赛马**：在不污染当前主仓工作区的前提下，让后台子代理实现备选方案或补齐单元测试，审查导出补丁后再决定是否合入。
+5. **复杂问题同会话多轮追问**：首轮 `submit` 设置 `reserve_minutes`（如 10～15 分钟），结合 `submit_followup` 沿同一对话记忆持续深挖，无需重复喂背景。
+6. **高字数文档与测试用例生成**：利用本机客户端订阅额度后台生成接口文档、CHANGELOG 或边界用例。
+
+### 不适用场景
+- **几秒钟即可完成的微任务**：启动与协议交接约有数十秒固定开销，简单问答或单行修改直接由主 AI 完成更快。
+- **高频批量并发压测 / 商业化批量调度**：违背个人合规定位且会被内置护栏限流。
+- **需要自动化切换模型或切换账号的流水线**：见下方风险与边界说明。
+
+---
+
+## 五、重要风险与安全提示
+
+请在使用前充分了解以下风险与系统边界：
+
+1. **账号风控与服务条款风险**
+   - 本项目通过 macOS Accessibility API 驱动本机官方 `Gemini.app` 客户端。请仅用于**个人低频、合规的日常开发辅助**，严禁调高并发或关闭限流去进行高频刷量、自动化轮询多账号或商业转售，否则可能触发平台限流或账号风控。
+   - **不支持通过 MCP 自动切换账号**：系统刻意只做只读账号识别与漂移拦截（`code: 20`）；如需换号，请在无在途任务时手动在 `Gemini.app` 中切号，并为新账号执行一次 `prepare-pool`。
+   - **默认沿用客户端当前选中模型**：当前未开放 MCP `model` 参数切换，如需更改模型请在 `Gemini.app` 界面手动选择。
+2. **`Gemini.app` 客户端升级导致 UI 失效风险**
+   - 本项目依赖 macOS `Gemini.app` 的 SwiftUI Accessibility 树结构（已在 `Gemini.app` v1.153 实机验证）。当 `Gemini.app` 发生大版本界面改版时，部分 AX 控件定位可能失效并触发 fail-closed 保护性报错，届时需同步更新 `native/` 下的定位逻辑。
+3. **Git Worktree 不是安全沙箱**
+   - `--isolation worktree` 仅用于隔离**并发文件写冲突**，方便导出干净补丁和随时丢弃；由于 `Gemini.app` 对整个已授权父目录拥有访问权限，Worktree **不能**替代操作系统级文件隔离。
+   - 切勿在默认配置下放行写/执行类工具的自动确认；执行写任务或不可信仓库审计时，务必保持默认 `manual` 人工确认模式。
+4. **隐私与凭据安全边界**
+   - 所有实际派发的任务都会在 `Gemini.app` 对应的专属槽位会话中留下短指针指令、工具调用卡片和模型回复记录。
+   - **严禁**在 `brief_text`、任务书或提示词中包含 API Key、密码、私钥、Token 或机密业务凭据。
+   - 私有状态目录（`~/Library/Application Support/gemini-agent/state`）会持久化任务元数据与不可变结果快照（权限 `0700`/`0600`），请妥善保护本机磁盘与用户账户安全。
+5. **异常隔离态（`quarantined`）处置原则**
+   - 当任务出现 `submission_unknown`、`pendingSend` 或取消后无法确认停止时，系统会自动隔离对应槽位以防重复执行或覆盖上下文。
+   - 请先打开 `Gemini.app` 肉眼确认该会话确实已经完全停止且无异常草稿，再执行 `pool-reset-quarantine` 手动解除隔离。
+
+---
+
+## 六、开发与回归测试
+
+```bash
+# 重新编译原生 Swift 助手并运行自检
+bash scripts/build_native.sh
+./bin/gemini-agent-ax self-test
+
+# 静态语法与空白检查
+python3 -m compileall -q gemini_agent tests
+git diff --check
+
+# 运行全套单元测试与回归测试
+python3 -m unittest discover -s tests -v
+```
