@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from gemini_agent.ax_client import AXClient
-from gemini_agent.config import AgentConfig
+from gemini_agent.config import AgentConfig, format_cli_command
 from gemini_agent.daemon import DaemonClient, _strict_json_loads
 from gemini_agent.mcp_server import AsyncMcpServer, TOOLS, _optional_int, _require_str
 from gemini_agent.models import ExitCode
@@ -25,8 +25,9 @@ SUPPORTED_BRIDGE_TOOLS = frozenset(ASYNC_BRIDGE_MCP_TOOLS | {"prepare_pool"})
 
 PREPARE_POOL_DISABLED_MSG = (
     "prepare_pool is disabled by default to preserve strict zero-popup mode. "
-    "Enable plugin option allowPreparePool=true in Magpie, or run "
-    "`python3 -m gemini_agent.cli --json prepare-pool --project <dir> --count 1` manually."
+    "Enable plugin option allowPreparePool=true in Magpie, or run `"
+    + format_cli_command("--json", "prepare-pool", "--project", "<dir>", "--count", "1")
+    + "` manually."
 )
 
 

@@ -102,7 +102,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
       capabilities: defineTool(
         ctx,
         "capabilities",
-        "Read-only environment diagnostics (runs in-process without spawning a persistent daemon when idle): call this first on setup or runtime errors to check strict-background zero-popup policy, Accessibility permission, Gemini.app window/sidebar state, Xcode CLT swiftc, anti-abuse guardrails, and observer health before advising minimal fixes.",
+        "Read-only environment diagnostics (runs in-process without spawning a persistent daemon when idle): call this first on setup or runtime errors to check strict-background zero-popup policy, Accessibility permission, Gemini.app window/sidebar state, Xcode CLT swiftc, anti-abuse guardrails, slot pool summary (slots_summary), and observer health before advising minimal fixes.",
         {
           type: "object",
           properties: {},

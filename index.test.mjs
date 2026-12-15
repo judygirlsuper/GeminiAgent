@@ -53,6 +53,7 @@ test("exports only plugin factory function and async-only 55s-safe tool schemas"
   assert.match(hooks.tool.get_task.description, /waiting_approval/i)
   assert.match(hooks.tool.get_task.description, /Do not tight-loop poll/i)
   assert.match(hooks.tool.get_result.description, /include_patch=true/i)
+  assert.match(hooks.tool.capabilities.description, /slots_summary/i)
   assert.match(hooks.tool.prepare_pool.description, /without looping/i)
   assert.equal(hooks.tool.prepare_pool.args?.properties?.name?.type, "string")
 })
@@ -71,6 +72,7 @@ test("prepare_pool disabled throws GeminiAgentToolError with code 12 (isError: t
         assert.equal(err.code, STRICT_BACKGROUND_BLOCKED_CODE)
         assert.equal(err.code, 12)
         assert.match(err.message, /allowPreparePool=true/)
+        assert.match(err.message, /PYTHONPATH=.*python3 -m gemini_agent\.cli/)
         return true
       },
     )

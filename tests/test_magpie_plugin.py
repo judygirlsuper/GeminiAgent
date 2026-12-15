@@ -298,7 +298,8 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(captured_cmds), 1)
 
     async def test_capabilities_never_spawns_daemon_and_daemon_exits_on_idle(self) -> None:
-        # 1) 在全新未启动 Daemon 的 state_dir 上调用 capabilities，绝不能拉起常驻 daemon.sock
+        # 1) 在全新未启动 Daemon 的 state_dir 上调用所有只读工具（status / get_task / get_result / capabilities），
+        #    绝不能拉起常驻 daemon.sock；且 capabilities 返回 slots_summary 与 slots_by_state
         fresh_state = self.tmp / "fresh_no_daemon_state"
         fresh_cfg = AgentConfig(
             state_dir=fresh_state,
@@ -310,13 +311,77 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             daemon_idle_timeout_sec=0.25,
         )
         fake_ax = FakeAXClient(str(self.mount))
+        mcp = AsyncMcpServer(fresh_cfg, caller_id="mcp_probe")
+
+        st_empty = await mcp._call_tool("status", {"all": True})
+        self.assertFalse(st_empty["isError"])
+        self.assertEqual(json.loads(st_empty["content"][0]["text"])["tasks"], [])
+        self.assertFalse(fresh_cfg.socket_path.exists(), "status must not spawn persistent daemon")
+
+        gt_miss = await mcp._call_tool("get_task", {"task_id": "task_nonexistent"})
+        self.assertTrue(gt_miss["isError"])
+        self.assertFalse(fresh_cfg.socket_path.exists(), "get_task must not spawn persistent daemon")
+
+        gr_miss = await mcp._call_tool("get_result", {"task_id": "task_nonexistent"})
+        self.assertTrue(gr_miss["isError"])
+        self.assertFalse(fresh_cfg.socket_path.exists(), "get_result must not spawn persistent daemon")
+
+        # 写入 2 个槽位（1 个 available、1 个 quarantined），验证无 Daemon 时 capabilities 仍只读返回槽位池概要
+        from gemini_agent.models import SlotState
+        from gemini_agent.store import StateStore
+
+        ro_store = StateStore(fresh_cfg.db_path)
+        ro_store.register_slot(
+            account_alias="user1",
+            conv_id="sidebar.conversation.c_slot_ok_1",
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            state=SlotState.AVAILABLE,
+            display_name="[GA] proj",
+        )
+        ro_store.register_slot(
+            account_alias="user1",
+            conv_id="sidebar.conversation.c_slot_bad_2",
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            state=SlotState.QUARANTINED,
+            display_name="[GA] proj #2",
+        )
+        with ro_store._write_tx() as conn:
+            conn.execute(
+                "UPDATE slots SET quarantine_reason = ? WHERE account_alias = ? AND conv_id = ?",
+                ("stop_timeout", "user1", "sidebar.conversation.c_slot_bad_2"),
+            )
+
         with mock.patch("gemini_agent.scheduler.AXClient", return_value=fake_ax):
-            mcp = AsyncMcpServer(fresh_cfg, caller_id="mcp_probe")
             res = await mcp._call_tool("capabilities", {})
             self.assertFalse(res["isError"])
             body = json.loads(res["content"][0]["text"])
             self.assertTrue(body["ok"])
+            doc = body["doctor"]
+            self.assertEqual(doc["slots_count"], 2)
+            self.assertEqual(doc["slots_by_state"], {"available": 1, "quarantined": 1})
+            by_cid = {s["conv_id"]: s for s in doc["slots_summary"]}
+            self.assertEqual(by_cid["sidebar.conversation.c_slot_ok_1"]["display_name"], "[GA] proj")
+            self.assertEqual(by_cid["sidebar.conversation.c_slot_bad_2"]["quarantine_reason"], "stop_timeout")
             self.assertFalse(fresh_cfg.socket_path.exists(), "capabilities must not spawn persistent daemon")
+
+        # 验证报错提示中附带的 CLI 命令自动包含动态 PYTHONPATH 且包含 python3 -m gemini_agent.cli
+        no_slot_proj = self.mount / "empty_proj"
+        no_slot_proj.mkdir()
+        sub_no_slot = await self.client.call(
+            "submit",
+            {"project_dir": str(no_slot_proj), "brief_text": "probe", "caller_id": "agentA"},
+            auto_start=False,
+        )
+        self.assertFalse(sub_no_slot["ok"])
+        self.assertIn("PYTHONPATH=", sub_no_slot["error"])
+        self.assertIn("python3 -m gemini_agent.cli", sub_no_slot["error"])
+        self.assertIn("allowPreparePool=true", sub_no_slot["error"])
+
+        from gemini_agent.plugin_bridge import PREPARE_POOL_DISABLED_MSG
+        self.assertIn("PYTHONPATH=", PREPARE_POOL_DISABLED_MSG)
+        self.assertIn("python3 -m gemini_agent.cli", PREPARE_POOL_DISABLED_MSG)
 
         # 2) Daemon 启动后无活跃任务满 daemon_idle_timeout_sec 自动优雅退出并清理 socket
         idle_sched = TaskScheduler(fresh_cfg, ax_client=fake_ax)  # type: ignore[arg-type]

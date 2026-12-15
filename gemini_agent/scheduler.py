@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from gemini_agent.ax_client import AXClient
-from gemini_agent.config import AgentConfig, PolicyStore, canonical_path
+from gemini_agent.config import AgentConfig, PolicyStore, canonical_path, format_cli_command
 from gemini_agent.models import (
     ConversationBadge,
     ExitCode,
@@ -475,18 +475,21 @@ class TaskScheduler:
                     "slot_status": admit_status,
                 }
             if admit_status == "no_slots":
+                prep_cmd = format_cli_command("prepare-pool", "--project", cproj, "--count", "1", "--json")
                 msg = (
                     f"项目 {cproj} 尚无专属后台槽位（strict-background 严禁自动弹窗建槽）。"
-                    f"请先显式运行：gemini-agent prepare-pool --project {cproj} --count 1"
+                    f"如使用 Magpie 插件请先启用选项 allowPreparePool=true 后调用 prepare_pool，"
+                    f"或在终端运行：{prep_cmd}"
                 )
                 code = ExitCode.UNMOUNTED_OR_NO_SLOT
             elif admit_status == "all_busy":
                 msg = f"项目 {cproj} 的专属槽位当前全部忙碌或处于追问保留期，请稍后重试"
                 code = ExitCode.RATE_LIMITED
             else:
+                pool_cmd = format_cli_command("pool-status", "--json")
                 msg = (
                     f"项目 {cproj} 的槽位均已达到轮数上限(retired)或处于异常隔离态(quarantined)，"
-                    f"请运行 gemini-agent pool-status 查看并显式补槽或解除隔离"
+                    f"请先调用 capabilities 查看槽位概要，或在终端运行 {pool_cmd} 核查后显式补槽或解除隔离"
                 )
                 code = ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED
             return {"ok": False, "code": int(code), "error": msg, "slot_status": admit_status}
@@ -1968,7 +1971,23 @@ class TaskScheduler:
         log_probe = await self._run_io(DiagnosticLogObserver(self.config.diagnostic_log_dir).prime_to_tail)
         settings_probe = await self._run_io(inspect_app_settings_readonly, self.config.app_settings_store)
         local_mcp_probe = await self._run_io(inspect_local_mcp_servers_readonly, self.config.local_mcp_store)
-        slots = [s.to_dict() for s in self.store.list_slots()]
+        raw_slots = self.store.list_slots()
+        slots_by_state: dict[str, int] = {}
+        slots_summary: list[dict[str, Any]] = []
+        for s in raw_slots:
+            st_val = s.state.value
+            slots_by_state[st_val] = slots_by_state.get(st_val, 0) + 1
+            entry: dict[str, Any] = {
+                "account_alias": s.account_alias,
+                "conv_id": s.conv_id,
+                "display_name": s.display_name,
+                "canonical_project": s.canonical_project,
+                "state": st_val,
+                "turns": s.turns,
+            }
+            if s.quarantine_reason:
+                entry["quarantine_reason"] = s.quarantine_reason
+            slots_summary.append(entry)
         guardrail_snap = self.store.check_guardrails(self.config.guardrails).snapshot
         return {
             "ok": bool(sql_ok and rc_chk == 0 and data_chk.get("ok")),
@@ -1981,6 +2000,8 @@ class TaskScheduler:
                 "local_mcp_servers": local_mcp_probe,
             },
             "guardrails": guardrail_snap,
-            "slots_count": len(slots),
+            "slots_count": len(raw_slots),
+            "slots_by_state": slots_by_state,
+            "slots_summary": slots_summary,
             "state_dir": str(self.config.state_dir),
         }

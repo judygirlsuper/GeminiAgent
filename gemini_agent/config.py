@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ from typing import Any, Optional
 from gemini_agent.models import ToolApprovalMode
 
 
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATE_DIR = Path.home() / "Library" / "Application Support" / "gemini-agent" / "state"
 DEFAULT_GEMINI_APP_PATH = Path("/Applications/Gemini.app")
 DEFAULT_DIAGNOSTIC_LOG_DIR = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
@@ -49,6 +51,13 @@ def canonical_path(raw: str | Path) -> str:
     """统一规范化绝对路径，解析 ~ 与符号链接。"""
     p = Path(str(raw).strip()).expanduser()
     return os.path.realpath(str(p))
+
+
+def format_cli_command(*cli_args: str) -> str:
+    """生成可在任意工作目录直接复制执行的 CLI 命令（自动带入当前包根目录 PYTHONPATH）。"""
+    pkg_quoted = shlex.quote(str(PACKAGE_ROOT))
+    tail = " ".join(shlex.quote(str(a)) for a in cli_args)
+    return f"PYTHONPATH={pkg_quoted} python3 -m gemini_agent.cli {tail}".strip()
 
 
 def ensure_private_dir(path: Path, mode: int = 0o700) -> Path:

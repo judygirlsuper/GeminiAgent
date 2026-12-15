@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from gemini_agent.config import GuardrailConfig, canonical_path, ensure_private_dir
+from gemini_agent.config import GuardrailConfig, canonical_path, ensure_private_dir, format_cli_command
 from gemini_agent.models import (
     ExitCode,
     GuardrailDecision,
@@ -241,9 +241,10 @@ class StateStore:
         }
 
         if gs["circuit_open"]:
+            reset_cmd = format_cli_command("guardrails", "reset", "--json")
             return GuardrailDecision(
                 allowed=False,
-                reason=f"安全熔断器已打开：{gs['circuit_reason'] or '连续异常'}（请排查后运行 gemini-agent guardrails reset）",
+                reason=f"安全熔断器已打开：{gs['circuit_reason'] or '连续异常'}（请排查后运行 {reset_cmd}）",
                 exit_code=ExitCode.CIRCUIT_OPEN,
                 snapshot=snap,
             )

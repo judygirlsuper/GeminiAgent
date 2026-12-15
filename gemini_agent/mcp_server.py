@@ -22,6 +22,7 @@ from typing import Any, Optional
 from gemini_agent import __version__
 from gemini_agent.config import AgentConfig
 from gemini_agent.daemon import DaemonClient, MAX_IPC_LINE_BYTES, _strict_json_loads
+from gemini_agent.models import ExitCode
 
 SERVER_INFO = {"name": "gemini-agent", "version": __version__}
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -395,7 +396,28 @@ class AsyncMcpServer:
 
         if name == "get_task":
             task_id = _require_str(args, "task_id")
-            resp = await self.client.call("get_task", {"task_id": task_id, "caller_id": self.caller_id})
+            resp: Optional[dict[str, Any]] = None
+            if await self.client.ping(timeout_sec=1.0) is not None:
+                try:
+                    resp = await self.client.call(
+                        "get_task",
+                        {"task_id": task_id, "caller_id": self.caller_id},
+                        auto_start=False,
+                    )
+                except Exception:
+                    resp = None
+            if resp is None:
+                # 纯只读查询绝不拉起常驻守护进程：无活跃 Daemon 时直接在进程内读 SQLite
+                if not self.config.db_path.is_file():
+                    resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"任务不存在：{task_id}"}
+                else:
+                    from gemini_agent.scheduler import TaskScheduler
+
+                    sched = TaskScheduler(self.config)
+                    try:
+                        resp = sched.get_task_view(task_id, caller_id=self.caller_id)
+                    finally:
+                        await sched.shutdown()
             return _tool_result(resp, is_error=not bool(resp.get("ok")))
 
         if name == "get_result":
@@ -403,16 +425,39 @@ class AsyncMcpServer:
             offset_chars = _optional_int(args, "offset_chars", 0, lo=0)
             max_chars = _optional_int(args, "max_chars", 32768, lo=1, hi=262144)
             include_patch = _optional_bool(args, "include_patch", False)
-            resp = await self.client.call(
-                "get_result",
-                {
-                    "task_id": task_id,
-                    "caller_id": self.caller_id,
-                    "offset_chars": offset_chars,
-                    "max_chars": max_chars,
-                    "include_patch": include_patch,
-                },
-            )
+            resp = None
+            if await self.client.ping(timeout_sec=1.0) is not None:
+                try:
+                    resp = await self.client.call(
+                        "get_result",
+                        {
+                            "task_id": task_id,
+                            "caller_id": self.caller_id,
+                            "offset_chars": offset_chars,
+                            "max_chars": max_chars,
+                            "include_patch": include_patch,
+                        },
+                        auto_start=False,
+                    )
+                except Exception:
+                    resp = None
+            if resp is None:
+                if not self.config.db_path.is_file():
+                    resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"任务不存在：{task_id}"}
+                else:
+                    from gemini_agent.scheduler import TaskScheduler
+
+                    sched = TaskScheduler(self.config)
+                    try:
+                        resp = await sched.get_result_page_async(
+                            task_id,
+                            caller_id=self.caller_id,
+                            offset_chars=offset_chars,
+                            max_chars=max_chars,
+                            include_patch=include_patch,
+                        )
+                    finally:
+                        await sched.shutdown()
             return _tool_result(resp, is_error=not bool(resp.get("ok")))
 
         if name == "cancel":
@@ -456,10 +501,30 @@ class AsyncMcpServer:
 
         if name == "status":
             show_all = _optional_bool(args, "all", False)
-            resp = await self.client.call(
-                "list_tasks",
-                {"caller_id": self.caller_id, "include_terminal": show_all, "limit": 50},
-            )
+            resp = None
+            if await self.client.ping(timeout_sec=1.0) is not None:
+                try:
+                    resp = await self.client.call(
+                        "list_tasks",
+                        {"caller_id": self.caller_id, "include_terminal": show_all, "limit": 50},
+                        auto_start=False,
+                    )
+                except Exception:
+                    resp = None
+            if resp is None:
+                if not self.config.db_path.is_file():
+                    resp = {"ok": True, "code": 0, "tasks": []}
+                else:
+                    from gemini_agent.store import StateStore
+
+                    store = StateStore(self.config.db_path)
+                    tasks = store.list_tasks(
+                        caller_id=self.caller_id,
+                        allow_all_callers=False,
+                        include_terminal=show_all,
+                        limit=50,
+                    )
+                    resp = {"ok": True, "code": 0, "tasks": [t.to_dict() for t in tasks]}
             return _tool_result(resp, is_error=not bool(resp.get("ok")))
 
         if name in ("dispatch", "followup"):
