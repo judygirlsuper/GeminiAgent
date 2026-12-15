@@ -48,7 +48,12 @@ test("exports only plugin factory function and async-only 55s-safe tool schemas"
     assert.equal(tool.args?.type, "object")
   }
   assert.match(hooks.tool.submit.description, /Never place API keys/i)
+  assert.match(hooks.tool.submit.description, /all_busy/i)
+  assert.match(hooks.tool.submit_followup.description, /reusing/i)
   assert.match(hooks.tool.get_task.description, /waiting_approval/i)
+  assert.match(hooks.tool.get_task.description, /Do not tight-loop poll/i)
+  assert.match(hooks.tool.get_result.description, /include_patch=true/i)
+  assert.match(hooks.tool.prepare_pool.description, /without looping/i)
   assert.equal(hooks.tool.prepare_pool.args?.properties?.name?.type, "string")
 })
 
