@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from gemini_agent import ax_client
 from gemini_agent.config import AgentConfig, GuardrailConfig
 from gemini_agent.daemon import DaemonClient, SupervisorDaemon
 from gemini_agent.models import ExitCode, TaskState
@@ -208,6 +210,71 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(ValueError):
             await execute_bridge_request({"tool": "unknown_tool", "arguments": {}}, config=self.cfg, daemon_client=self.client)
+
+        # prepare_pool 默认禁用（双端守门），需显式 allow_prepare_pool=True 才放行
+        pp_denied, pp_denied_err = await execute_bridge_request(
+            {"tool": "prepare_pool", "arguments": {"dir": str(self.proj), "count": 1}, "caller_id": "claude"},
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertTrue(pp_denied_err)
+        self.assertFalse(pp_denied["ok"])
+        self.assertEqual(pp_denied["code"], int(ExitCode.STRICT_BACKGROUND_BLOCKED))
+
+        pp_ok, pp_ok_err = await execute_bridge_request(
+            {
+                "tool": "prepare_pool",
+                "arguments": {"dir": str(self.proj), "count": 1},
+                "caller_id": "claude",
+                "allow_prepare_pool": True,
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(pp_ok_err)
+        self.assertTrue(pp_ok["ok"])
+
+    def test_ax_client_readonly_stale_binary_falls_back_to_private_state_bin(self) -> None:
+        ro_pkg = self.tmp / "ro_pkg"
+        ro_bin_dir = ro_pkg / "bin"
+        ro_bin_dir.mkdir(parents=True)
+        stale_bin = ro_bin_dir / "gemini-agent-ax"
+        stale_bin.write_bytes(b"stale-binary")
+        stale_bin.with_suffix(".sha256").write_text("0000000000000000\n", encoding="utf-8")
+        os.chmod(stale_bin, 0o555)
+        os.chmod(stale_bin.with_suffix(".sha256"), 0o444)
+        os.chmod(ro_bin_dir, 0o555)
+        os.chmod(ro_pkg, 0o555)
+
+        try:
+            fallback_bin = self.cfg.state_dir / "bin" / "gemini-agent-ax"
+
+            def _fake_swiftc(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"compiled-ok")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(ax_client, "DEFAULT_HELPER_BIN", stale_bin),
+                mock.patch.object(ax_client, "compute_native_source_digest", return_value="freshdigest1234"),
+                mock.patch.object(ax_client, "_matches_host_arch", return_value=True),
+                mock.patch.object(ax_client, "_is_quarantined", return_value=False),
+                mock.patch.object(shutil, "which", return_value="/usr/bin/swiftc"),
+                mock.patch.object(subprocess, "run", side_effect=_fake_swiftc),
+            ):
+                client = ax_client.AXClient(self.cfg)
+                built = client.ensure_binary()
+                self.assertEqual(built, fallback_bin)
+                self.assertTrue(fallback_bin.is_file())
+                self.assertEqual(os.stat(fallback_bin.parent).st_mode & 0o777, 0o700)
+                # 二次调用命中已编译缓存，不再触发 swiftc
+                built2 = client.ensure_binary()
+                self.assertEqual(built2, fallback_bin)
+        finally:
+            os.chmod(ro_pkg, 0o755)
+            os.chmod(ro_bin_dir, 0o755)
+            os.chmod(stale_bin, 0o644)
+            os.chmod(stale_bin.with_suffix(".sha256"), 0o644)
 
 
 if __name__ == "__main__":

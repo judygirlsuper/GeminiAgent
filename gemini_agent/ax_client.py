@@ -74,45 +74,57 @@ class AXClient:
         if self.config.helper_bin_override is not None:
             return self.config.helper_bin_override
 
-        bin_path = DEFAULT_HELPER_BIN
-        # 插件在只读目录安装时回退到用户私有状态目录编译辅助二进制
-        if not bin_path.is_file():
-            try:
-                bin_path.parent.mkdir(parents=True, exist_ok=True)
-                if not os.access(str(bin_path.parent), os.W_OK):
-                    bin_path = self.config.state_dir / "bin" / "gemini-agent-ax"
-            except OSError:
-                bin_path = self.config.state_dir / "bin" / "gemini-agent-ax"
-        digest_file = bin_path.with_suffix(".sha256")
         expected_digest = compute_native_source_digest()
 
-        def _up_to_date() -> bool:
-            if not bin_path.is_file():
+        def _up_to_date(target: Path) -> bool:
+            if not target.is_file():
                 return False
-            if not _matches_host_arch(bin_path):
+            if not _matches_host_arch(target):
                 return False
-            if _is_quarantined(bin_path):
+            if _is_quarantined(target):
                 return False
-            if digest_file.is_file():
+            df = target.with_suffix(".sha256")
+            if df.is_file():
                 try:
-                    return digest_file.read_text(encoding="utf-8").strip() == expected_digest
+                    return df.read_text(encoding="utf-8").strip() == expected_digest
                 except OSError:
                     return False
             return False
 
-        if _up_to_date():
-            return bin_path
+        # 优先直接复用已是最新版本的默认助手二进制（即使包目录为只读）
+        if _up_to_date(DEFAULT_HELPER_BIN):
+            return DEFAULT_HELPER_BIN
+
+        bin_path = DEFAULT_HELPER_BIN
+        use_private_state_bin = False
+        try:
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+            if not os.access(str(bin_path.parent), os.W_OK):
+                use_private_state_bin = True
+        except OSError:
+            use_private_state_bin = True
+        if use_private_state_bin:
+            bin_path = self.config.state_dir / "bin" / "gemini-agent-ax"
+            if _up_to_date(bin_path):
+                return bin_path
+
+        digest_file = bin_path.with_suffix(".sha256")
 
         ensure_private_dir(self.config.build_lock_path.parent, 0o700)
         with self.config.build_lock_path.open("a+") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
-                if _up_to_date():
+                if _up_to_date(DEFAULT_HELPER_BIN):
+                    return DEFAULT_HELPER_BIN
+                if _up_to_date(bin_path):
                     return bin_path
                 swiftc = shutil.which("swiftc")
                 if not swiftc:
                     raise RuntimeError("未检测到 swiftc，请先安装 Xcode Command Line Tools：xcode-select --install")
-                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                if use_private_state_bin:
+                    ensure_private_dir(bin_path.parent, 0o700)
+                else:
+                    bin_path.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-ax.", suffix=".tmp", dir=str(bin_path.parent))
                 os.close(fd)
                 tmp_bin = Path(tmp_name)

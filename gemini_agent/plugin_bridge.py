@@ -11,8 +11,14 @@ from typing import Any
 from gemini_agent.config import AgentConfig
 from gemini_agent.daemon import DaemonClient, _strict_json_loads
 from gemini_agent.mcp_server import AsyncMcpServer, TOOLS, _optional_int, _require_str
+from gemini_agent.models import ExitCode
 
 SUPPORTED_BRIDGE_TOOLS = frozenset({t["name"] for t in TOOLS} | {"prepare_pool"})
+PREPARE_POOL_DISABLED_MSG = (
+    "prepare_pool is disabled by default to preserve strict zero-popup mode. "
+    "Enable plugin option allowPreparePool=true in Magpie, or run "
+    "`python3 -m gemini_agent.cli --json prepare-pool --project <dir> --count 1` manually."
+)
 
 
 def normalize_caller_id(raw: Any, default: str = "magpie_tools") -> str:
@@ -53,6 +59,13 @@ async def execute_bridge_request(
     client = daemon_client or DaemonClient(cfg)
 
     if tool_name == "prepare_pool":
+        allowed = bool(req.get("allow_prepare_pool", False)) or os.environ.get("GEMINI_AGENT_ALLOW_PREPARE_POOL", "").strip() == "1"
+        if not allowed:
+            return {
+                "ok": False,
+                "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
+                "error": PREPARE_POOL_DISABLED_MSG,
+            }, True
         project_dir = _require_str(args, "dir")
         count = _optional_int(args, "count", 1, lo=1, hi=4)
         resp = await client.call(
