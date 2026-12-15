@@ -23,6 +23,8 @@ test("exports only plugin factory function and valid tool schemas", async () => 
   }
   assert.match(hooks.tool.submit.description, /Never place API keys/i)
   assert.match(hooks.tool.get_task.description, /waiting_approval/i)
+  assert.equal("rename_slot" in hooks.tool, false)
+  assert.equal(hooks.tool.prepare_pool.args?.properties?.name?.type, "string")
 })
 
 test("prepare_pool is disabled by default to preserve strict zero-popup guarantee", async () => {

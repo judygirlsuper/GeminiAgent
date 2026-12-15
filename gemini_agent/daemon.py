@@ -330,6 +330,14 @@ class SupervisorDaemon:
                 return await self.scheduler.prepare_pool(
                     project_dir=str(params.get("project_dir") or ""),
                     count=int(params.get("count") or 1),
+                    name=str(params.get("name") or ""),
+                )
+
+            if method == "rename_slot":
+                return await self.scheduler.rename_slot(
+                    conv_id=str(params.get("conv_id") or ""),
+                    name=str(params.get("name") or ""),
+                    account_alias=str(params.get("account_alias") or ""),
                 )
 
             if method == "pool_status":

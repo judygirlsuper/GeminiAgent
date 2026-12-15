@@ -97,9 +97,13 @@ magpie library project plugin on . gemini-agent
 
 ### 5. 为项目预建后台专属槽位（每个项目首次执行一次）
 ```bash
+# 默认自动将侧边栏会话命名为 "[GA] <项目名>"（同项目多槽自动追加 #2、#3）
 python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json
+
+# 也可在建槽时显式指定自定义名称
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --name "[GA] MyApp Audit" --json
 ```
-> 正常后台派发（`strict-background`）绝不会弹出 `Gemini.app` 菜单；因此必须先对目标项目执行一次 `prepare-pool` 建立专属槽位。
+> 正常后台派发（`strict-background`）绝不会弹出 `Gemini.app` 菜单；因此必须先对目标项目执行一次 `prepare-pool` 建立专属槽位。建槽完成后会在同一次显式维护窗口中精确重命名侧边栏会话（若未来 `Gemini.app` UI 改版导致重命名失败会自动降级，不阻断建槽）。
 
 ---
 
@@ -123,8 +127,9 @@ python3 -m gemini_agent.cli result --task-id <task_id> --include-patch --json
 # 取消在途任务
 python3 -m gemini_agent.cli cancel --task-id <task_id> --json
 
-# 查看槽位池状态 / 人工核实空闲后解除异常隔离
+# 查看槽位池状态 / 重命名已有空闲槽位 / 人工核实空闲后解除异常隔离
 python3 -m gemini_agent.cli pool-status --json
+python3 -m gemini_agent.cli rename-slot --conv-id <conv_id> --name "[GA] my-app" --json
 python3 -m gemini_agent.cli pool-reset-quarantine --account <alias> --conv-id <conv_id> --json
 
 # 查看或重置反刷量护栏与熔断器

@@ -316,17 +316,45 @@ class AXClient:
             timeout_sec=max(self.config.stop_timeout_sec, wait_sec + 3.0),
         )
 
-    def prepare_slot(self, *, mount_dir: str, project_dir: str) -> tuple[int, dict[str, Any]]:
-        """显式建槽维护接口：唯一允许传 explicit-setup 策略的入口。"""
-        return self.invoke(
-            [
-                "prepare-slot",
-                "--policy",
-                RunPolicy.EXPLICIT_SETUP.value,
-                "--mount-dir",
-                mount_dir,
-                "--project-dir",
-                project_dir,
-            ],
-            timeout_sec=60.0,
-        )
+    def prepare_slot(
+        self,
+        *,
+        mount_dir: str,
+        project_dir: str,
+        slot_name: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        """显式建槽维护接口：允许传 explicit-setup 策略并可选指定槽位显示名称。"""
+        args = [
+            "prepare-slot",
+            "--policy",
+            RunPolicy.EXPLICIT_SETUP.value,
+            "--mount-dir",
+            mount_dir,
+            "--project-dir",
+            project_dir,
+        ]
+        clean_name = str(slot_name or "").strip()
+        if clean_name:
+            args.extend(["--name", clean_name])
+        return self.invoke(args, timeout_sec=60.0)
+
+    def rename_slot(
+        self,
+        *,
+        conv_id: str,
+        name: str,
+        expected_account: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        """显式维护接口：重命名指定槽位在 Gemini.app 侧边栏中的显示标题（仅 explicit-setup）。"""
+        args = [
+            "rename-slot",
+            "--policy",
+            RunPolicy.EXPLICIT_SETUP.value,
+            "--conv-id",
+            conv_id,
+            "--name",
+            name,
+        ]
+        if expected_account:
+            args.extend(["--expected-account", expected_account])
+        return self.invoke(args, timeout_sec=30.0)

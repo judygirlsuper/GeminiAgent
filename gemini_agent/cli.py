@@ -203,8 +203,21 @@ async def _run_async(args: argparse.Namespace) -> int:
     if cmd == "prepare-pool":
         resp = await client.call(
             "prepare_pool",
-            {"project_dir": args.project, "count": args.count},
+            {"project_dir": args.project, "count": args.count, "name": args.name or ""},
             timeout_sec=120.0 * max(1, args.count),
+        )
+        _emit(resp, as_json=args.json)
+        return int(resp.get("code", 0 if resp.get("ok") else 1))
+
+    if cmd == "rename-slot":
+        resp = await client.call(
+            "rename_slot",
+            {
+                "conv_id": args.conv_id,
+                "name": args.name,
+                "account_alias": args.account or "",
+            },
+            timeout_sec=45.0,
         )
         _emit(resp, as_json=args.json)
         return int(resp.get("code", 0 if resp.get("ok") else 1))
@@ -297,6 +310,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prep = sub.add_parser("prepare-pool", parents=[common], help="显式维护命令：为指定项目预建专属后台槽位")
     sp_prep.add_argument("--project", required=True, help="目标项目目录")
     sp_prep.add_argument("--count", type=int, default=1)
+    sp_prep.add_argument("--name", default="", help="自定义侧边栏会话名称（留空则自动命名为 [GA] <项目名>）")
+
+    sp_ren = sub.add_parser("rename-slot", parents=[common], help="显式维护命令：重命名指定槽位在 Gemini.app 侧边栏中的显示名称")
+    sp_ren.add_argument("--conv-id", required=True, help="目标槽位会话 ID（如 sidebar.conversation.c_...）")
+    sp_ren.add_argument("--name", required=True, help="新的侧边栏显示名称（如 [GA] MyProject）")
+    sp_ren.add_argument("--account", default="", help="槽位所属账号别名（留空则自动使用当前活跃账号）")
 
     sp_ps = sub.add_parser("pool-status", parents=[common], help="查看会话槽位池状态")
     sp_ps.add_argument("--project", default="")

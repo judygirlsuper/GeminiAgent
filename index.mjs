@@ -110,6 +110,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
           properties: {
             dir: { type: "string", description: "Absolute path to the already-authorized project directory." },
             count: { type: "integer", description: "Number of background slots to initialize (1..4, default 1)." },
+            name: { type: "string", description: "Optional custom sidebar display name (defaults to '[GA] <project>')." },
           },
           required: ["dir"],
         },

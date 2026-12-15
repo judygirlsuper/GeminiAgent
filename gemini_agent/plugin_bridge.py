@@ -68,9 +68,12 @@ async def execute_bridge_request(
             }, True
         project_dir = _require_str(args, "dir")
         count = _optional_int(args, "count", 1, lo=1, hi=4)
+        raw_name = args.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError("参数 `name` 必须为字符串")
         resp = await client.call(
             "prepare_pool",
-            {"project_dir": project_dir, "count": count},
+            {"project_dir": project_dir, "count": count, "name": (raw_name or "").strip()},
             timeout_sec=120.0 * count,
         )
         return resp, not bool(resp.get("ok"))

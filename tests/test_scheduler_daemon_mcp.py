@@ -33,6 +33,10 @@ class FakeAXClient:
         self.keep_active_after_write: bool = False
         self._completed_convs: set[str] = set()
         self._last_task_info: dict[str, tuple[str, str, Path]] = {}
+        self._slot_seq: int = 0
+        self.prepare_rename_warning: str = ""
+        self.prepare_fallback_desc: str = ""
+        self.rename_should_fail: bool = False
 
     def check(self) -> tuple[int, dict[str, Any]]:
         self.calls.append(("check", {}))
@@ -225,9 +229,68 @@ class FakeAXClient:
             "stopped": self.stop_returns_true,
         }
 
-    def prepare_slot(self, *, mount_dir: str, project_dir: str) -> tuple[int, dict[str, Any]]:
-        self.calls.append(("prepare-slot", {"mount_dir": mount_dir, "project_dir": project_dir}))
-        return 0, {"ok": True, "code": 0, "conv_id": "sidebar.conversation.c_9999999999999999"}
+    def prepare_slot(
+        self,
+        *,
+        mount_dir: str,
+        project_dir: str,
+        slot_name: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        self._slot_seq += 1
+        cid = (
+            "sidebar.conversation.c_9999999999999999"
+            if self._slot_seq == 1
+            else f"sidebar.conversation.c_999999999999{self._slot_seq:04d}"
+        )
+        self.calls.append(
+            ("prepare-slot", {"mount_dir": mount_dir, "project_dir": project_dir, "slot_name": slot_name})
+        )
+        if self.prepare_rename_warning:
+            return 0, {
+                "ok": True,
+                "code": 0,
+                "conv_id": cid,
+                "display_name": self.prepare_fallback_desc,
+                "sidebar_desc": self.prepare_fallback_desc,
+                "renamed": False,
+                "rename_warning": self.prepare_rename_warning,
+            }
+        applied = slot_name or f"[GA] {Path(project_dir).name or 'project'}"
+        return 0, {
+            "ok": True,
+            "code": 0,
+            "conv_id": cid,
+            "display_name": applied,
+            "sidebar_desc": applied,
+            "renamed": True,
+        }
+
+    def rename_slot(
+        self,
+        *,
+        conv_id: str,
+        name: str,
+        expected_account: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        self.calls.append(
+            ("rename-slot", {"conv_id": conv_id, "name": name, "expected_account": expected_account})
+        )
+        if self.rename_should_fail:
+            return int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED), {
+                "ok": False,
+                "code": int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED),
+                "conv_id": conv_id,
+                "renamed": False,
+                "error": "模拟 Rename 弹窗未出现",
+            }
+        return 0, {
+            "ok": True,
+            "code": 0,
+            "conv_id": conv_id,
+            "display_name": name,
+            "sidebar_desc": name,
+            "renamed": True,
+        }
 
 
 class TestSchedulerDaemonMcp(unittest.IsolatedAsyncioTestCase):
@@ -508,6 +571,208 @@ class TestSchedulerDaemonMcp(unittest.IsolatedAsyncioTestCase):
         pre_evs = [e for e in evs if e.get("event_type") == "pre_dispatch_meta"]
         self.assertEqual(len(pre_evs), 1)
         self.assertEqual(pre_evs[0]["detail"]["prompt_mentions"], ["sample-ssh-mcp"])
+
+    def test_store_migrates_legacy_slots_table_adding_display_name(self) -> None:
+        import sqlite3
+        from gemini_agent.store import StateStore
+
+        legacy_db = self.tmp / "legacy_state.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.executescript(
+            """
+            CREATE TABLE slots (
+                account_alias TEXT NOT NULL,
+                conv_id TEXT NOT NULL,
+                canonical_mount TEXT NOT NULL,
+                canonical_project TEXT NOT NULL,
+                state TEXT NOT NULL,
+                turns INTEGER NOT NULL DEFAULT 0,
+                lease_epoch INTEGER NOT NULL DEFAULT 0,
+                active_task_id TEXT NOT NULL DEFAULT '',
+                owner_caller_id TEXT NOT NULL DEFAULT '',
+                reserved_until REAL NOT NULL DEFAULT 0.0,
+                quarantine_reason TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (account_alias, conv_id)
+            );
+            INSERT INTO slots VALUES (
+                'user1', 'sidebar.conversation.c_legacy0001',
+                '/tmp/m', '/tmp/m/demo', 'available',
+                0, 1, '', '', 0.0, '', 100.0, 100.0
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        store = StateStore(legacy_db)
+        slot = store.get_slot("user1", "sidebar.conversation.c_legacy0001")
+        self.assertIsNotNone(slot)
+        assert slot is not None
+        self.assertEqual(slot.display_name, "")
+
+        updated = store.update_slot_display_name("user1", "sidebar.conversation.c_legacy0001", "[GA] demo")
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(updated.display_name, "[GA] demo")
+
+    async def test_slot_naming_prepare_pool_defaults_custom_and_fallback(self) -> None:
+        from gemini_agent.scheduler import format_default_slot_name, sanitize_slot_name
+
+        self.assertEqual(sanitize_slot_name("  [GA]   demo\n\tapp "), "[GA] demo app")
+        self.assertEqual(len(sanitize_slot_name("x" * 80)), 64)
+        self.assertEqual(format_default_slot_name(str(self.proj), index=1), "[GA] proj")
+        self.assertEqual(format_default_slot_name(str(self.proj), index=2), "[GA] proj #2")
+
+        # 1) 首次默认命名 -> [GA] proj
+        r1 = await self.client.call("prepare_pool", {"project_dir": str(self.proj), "count": 1}, auto_start=False)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["created"][0]["display_name"], "[GA] proj")
+        self.assertTrue(r1["created"][0]["renamed"])
+
+        # 2) 再次默认建槽 -> 自动编号 [GA] proj #2
+        r2 = await self.client.call("prepare_pool", {"project_dir": str(self.proj), "count": 1}, auto_start=False)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["created"][0]["display_name"], "[GA] proj #2")
+
+        # 3) 自定义名称批量建 2 个槽位 -> [GA] Audit 与 [GA] Audit #2
+        r3 = await self.client.call(
+            "prepare_pool",
+            {"project_dir": str(self.proj), "count": 2, "name": "[GA] Audit"},
+            auto_start=False,
+        )
+        self.assertTrue(r3["ok"])
+        self.assertEqual([c["display_name"] for c in r3["created"]], ["[GA] Audit", "[GA] Audit #2"])
+
+        # 4) 原生重命名 UI 改版降级失败时不阻断建槽，如实记录侧边栏标题与告警
+        self.fake_ax.prepare_rename_warning = "未找到 Rename 弹窗"
+        self.fake_ax.prepare_fallback_desc = "Fallback Auto Title"
+        r4 = await self.client.call("prepare_pool", {"project_dir": str(self.proj), "count": 1}, auto_start=False)
+        self.assertTrue(r4["ok"])
+        self.assertEqual(r4["created"][0]["display_name"], "Fallback Auto Title")
+        self.assertFalse(r4["created"][0]["renamed"])
+        self.assertIn("Rename", r4["created"][0]["rename_warning"])
+
+    async def test_rename_slot_updates_db_rejects_leased_and_never_exposed_to_mcp(self) -> None:
+        import subprocess
+        from gemini_agent.ax_client import DEFAULT_HELPER_BIN
+        from gemini_agent.cli import build_parser
+        from gemini_agent.mcp_server import TOOLS
+        from gemini_agent.plugin_bridge import SUPPORTED_BRIDGE_TOOLS
+
+        # 1) 严禁将 rename_slot 暴露给 MCP 或 Magpie LLM 工具面
+        self.assertNotIn("rename_slot", {t["name"] for t in TOOLS})
+        self.assertNotIn("rename_slot", SUPPORTED_BRIDGE_TOOLS)
+
+        # 2) CLI 参数解析支持 prepare-pool --name 与 rename-slot
+        parser = build_parser()
+        ns_prep = parser.parse_args(["prepare-pool", "--project", str(self.proj), "--name", "[GA] Custom"])
+        self.assertEqual(ns_prep.name, "[GA] Custom")
+        ns_ren = parser.parse_args(["rename-slot", "--conv-id", "sidebar.conversation.c_1", "--name", "[GA] Renamed", "--account", "user1"])
+        self.assertEqual(ns_ren.conv_id, "sidebar.conversation.c_1")
+        self.assertEqual(ns_ren.name, "[GA] Renamed")
+        self.assertEqual(ns_ren.account, "user1")
+
+        # 3) 空闲槽位重命名成功并落库
+        cid = "sidebar.conversation.c_ren0000000000001"
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id=cid,
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            display_name="[GA] OldName",
+        )
+        res_ok = await self.client.call(
+            "rename_slot",
+            {"conv_id": cid, "name": "[GA] NewName"},
+            auto_start=False,
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertTrue(res_ok["renamed"])
+        self.assertEqual(res_ok["display_name"], "[GA] NewName")
+        ps = await self.client.call("pool_status", {"project_dir": str(self.proj)}, auto_start=False)
+        self.assertEqual(ps["slots"][0]["display_name"], "[GA] NewName")
+
+        # 4) 拒绝重命名正在执行任务（leased）的在途槽位，且不触发 AX rename-slot
+        slot_leased, _ = self.scheduler.store.acquire_project_slot(
+            account_alias="user1",
+            canonical_project=str(self.proj),
+            task_id="task_busy_1",
+            caller_id="agentA",
+            max_turns=10,
+        )
+        self.assertIsNotNone(slot_leased)
+        before_ren_calls = len([c for c in self.fake_ax.calls if c[0] == "rename-slot"])
+        res_busy = await self.client.call(
+            "rename_slot",
+            {"conv_id": cid, "name": "[GA] ShouldReject"},
+            auto_start=False,
+        )
+        self.assertFalse(res_busy["ok"])
+        self.assertEqual(res_busy["code"], int(ExitCode.RATE_LIMITED))
+        after_ren_calls = len([c for c in self.fake_ax.calls if c[0] == "rename-slot"])
+        self.assertEqual(before_ren_calls, after_ren_calls)
+
+        # 5) 原生二进制 strict-background 硬拒 rename-slot（返回 code=12）
+        if DEFAULT_HELPER_BIN.is_file():
+            proc = subprocess.run(
+                [
+                    str(DEFAULT_HELPER_BIN),
+                    "rename-slot",
+                    "--policy",
+                    "strict-background",
+                    "--conv-id",
+                    "sidebar.conversation.c_dummy",
+                    "--name",
+                    "[GA] Test",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, int(ExitCode.STRICT_BACKGROUND_BLOCKED))
+            body = json.loads(proc.stdout.strip())
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["code"], int(ExitCode.STRICT_BACKGROUND_BLOCKED))
+
+    async def test_submit_and_waiting_approval_propagate_slot_name(self) -> None:
+        cid = "sidebar.conversation.c_appr000000000001"
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id=cid,
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            display_name="[GA] MyDemo",
+        )
+        self.fake_ax.send_behavior = "needs_approval"
+        sub = await self.client.call(
+            "submit",
+            {
+                "project_dir": str(self.proj),
+                "brief_text": "检查构建配置",
+                "caller_id": "agentA",
+            },
+            auto_start=False,
+        )
+        self.assertTrue(sub["ok"])
+        self.assertEqual(sub["slot_name"], "[GA] MyDemo")
+        tid = sub["task_id"]
+
+        view: dict[str, Any] = {}
+        for _ in range(30):
+            view = await self.client.call("get_task", {"task_id": tid, "caller_id": "agentA"}, auto_start=False)
+            if view.get("task", {}).get("state") == TaskState.WAITING_APPROVAL.value:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(view["task"]["state"], TaskState.WAITING_APPROVAL.value)
+        self.assertEqual(view["slot_name"], "[GA] MyDemo")
+        self.assertEqual(view["task"]["slot_name"], "[GA] MyDemo")
+        self.assertIn("[GA] MyDemo", view.get("approval_hint", ""))
+        self.assertIn("read_file", view.get("approval_hint", ""))
+
+        # 清理挂起任务
+        await self.client.call("cancel", {"task_id": tid, "caller_id": "agentA"}, auto_start=False)
 
 
 if __name__ == "__main__":

@@ -97,9 +97,13 @@ In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygir
 
 ### 5. Pre-Create a Dedicated Background Slot (Once per Project)
 ```bash
+# Automatically renames the sidebar session to "[GA] <project>" (or "#2", "#3" for additional slots)
 python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json
+
+# Or specify an explicit custom sidebar display name
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --name "[GA] MyApp Audit" --json
 ```
-> Because `strict-background` never opens `Gemini.app` menus during normal dispatch, each new project needs one initial `prepare-pool` run.
+> Because `strict-background` never opens `Gemini.app` menus during normal dispatch, each new project needs one initial `prepare-pool` run. The sidebar title is set once during this explicit setup window (and degrades gracefully without blocking slot creation if a future `Gemini.app` UI update changes the rename sheet).
 
 ---
 
@@ -123,8 +127,9 @@ python3 -m gemini_agent.cli result --task-id <task_id> --include-patch --json
 # Cancel an active task
 python3 -m gemini_agent.cli cancel --task-id <task_id> --json
 
-# Inspect slot pool / manually clear quarantine after confirming idle in Gemini.app
+# Inspect slot pool / rename an idle slot / manually clear quarantine after confirming idle in Gemini.app
 python3 -m gemini_agent.cli pool-status --json
+python3 -m gemini_agent.cli rename-slot --conv-id <conv_id> --name "[GA] my-app" --json
 python3 -m gemini_agent.cli pool-reset-quarantine --account <alias> --conv-id <conv_id> --json
 
 # Inspect or reset rate-limit guardrails and circuit breaker
