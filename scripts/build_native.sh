@@ -13,11 +13,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-MOD_CACHE="${TMPDIR:-/tmp}/gemini-agent-swift-module-cache"
-if [ ! -w "${TMPDIR:-/tmp}" ]; then
-  MOD_CACHE="/tmp/gemini-agent-swift-module-cache"
+STATE_ROOT="${GEMINI_AGENT_STATE_DIR:-$HOME/Library/Application Support/gemini-agent/state}"
+if mkdir -p "$STATE_ROOT/swift-module-cache" 2>/dev/null; then
+  MOD_CACHE="$STATE_ROOT/swift-module-cache"
+else
+  MOD_CACHE="$ROOT_DIR/.build/swift-module-cache"
+  mkdir -p "$MOD_CACHE"
 fi
-mkdir -p "$MOD_CACHE"
+chmod 0700 "$MOD_CACHE"
 
 swiftc -O \
   -module-cache-path "$MOD_CACHE" \

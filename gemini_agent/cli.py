@@ -13,7 +13,11 @@ from gemini_agent import __version__
 from gemini_agent.config import AgentConfig
 from gemini_agent.daemon import DaemonClient, SupervisorDaemon
 from gemini_agent.models import ExitCode, IsolationMode, ToolApprovalMode
-from gemini_agent.setup_agent import configure_agents
+
+try:
+    from gemini_agent.setup_agent import configure_agents as _configure_agents
+except ImportError:
+    _configure_agents = None  # type: ignore[assignment]
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
@@ -256,8 +260,8 @@ async def _run_async(args: argparse.Namespace) -> int:
         _emit(resp, as_json=args.json)
         return int(resp.get("code", 0 if resp.get("ok") else 1))
 
-    if cmd == "setup-agent":
-        resp = configure_agents(args.agent, dry_run=args.dry_run, uninstall=args.uninstall)
+    if cmd == "setup-agent" and _configure_agents is not None:
+        resp = _configure_agents(args.agent, dry_run=args.dry_run, uninstall=args.uninstall)
         _emit(resp, as_json=args.json)
         return 0 if resp.get("ok") else 1
 
@@ -342,10 +346,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor", parents=[common], help="纯只读环境与观测器体检")
 
-    sp_sa = sub.add_parser("setup-agent", parents=[common], help="幂等接入本机 AI 宿主 MCP（自动备份，支持预览与回滚）")
-    sp_sa.add_argument("--agent", action="append", required=True, choices=["all", "antigravity", "claude", "codex", "cursor"])
-    sp_sa.add_argument("--dry-run", action="store_true")
-    sp_sa.add_argument("--uninstall", action="store_true")
+    if _configure_agents is not None:
+        sp_sa = sub.add_parser("setup-agent", parents=[common], help="幂等接入本机 AI 宿主 MCP（自动备份，支持预览与回滚）")
+        sp_sa.add_argument("--agent", action="append", required=True, choices=["all", "antigravity", "claude", "codex", "cursor"])
+        sp_sa.add_argument("--dry-run", action="store_true")
+        sp_sa.add_argument("--uninstall", action="store_true")
 
     return p
 

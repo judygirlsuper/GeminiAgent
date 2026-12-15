@@ -1,6 +1,7 @@
-"""Magpie 双栖插件（Tools 插件入口 + Library/Claude 插件清单 + 跨目录桥接）专项回归测试。"""
+"""Magpie 插件（55s 异步契约 + 私有 state_dir 编译 + 只读免拉起常驻 + 空闲自动退出 + 可选 setup_agent 解耦）回归测试。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -11,9 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gemini_agent import ax_client
+from gemini_agent import ax_client, cli
 from gemini_agent.config import AgentConfig, GuardrailConfig
 from gemini_agent.daemon import DaemonClient, SupervisorDaemon
+from gemini_agent.mcp_server import AsyncMcpServer
 from gemini_agent.models import ExitCode, TaskState
 from gemini_agent.plugin_bridge import SUPPORTED_BRIDGE_TOOLS, execute_bridge_request, normalize_caller_id
 from gemini_agent.scheduler import TaskScheduler
@@ -30,19 +32,25 @@ class TestMagpiePluginPackagingSync(unittest.TestCase):
         self.assertEqual(pkg["main"], "./index.mjs")
         self.assertEqual(pkg["exports"]["."], "./index.mjs")
         self.assertTrue(pkg["magpie"]["icon"].startswith("data:image/svg+xml;base64,"))
-        for req_entry in ("index.mjs", "magpie_plugin", "gemini_agent", "native", "scripts", "skills", "agents", ".claude-plugin", ".mcp.json", "LICENSE"):
+        for req_entry in ("index.mjs", "magpie_plugin", "gemini_agent", "native", "README.md", "LICENSE"):
             self.assertIn(req_entry, pkg["files"])
             self.assertTrue((REPO_ROOT / req_entry).exists(), f"missing {req_entry}")
 
-        c_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(c_plugin["name"], "gemini-agent")
-        c_market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual(c_market["plugins"][0]["source"], "./")
-        mcp_json = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
-        self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/mcp_entry.sh", mcp_json["mcpServers"]["gemini-agent"]["args"])
-        self.assertTrue(os.access(REPO_ROOT / "scripts" / "mcp_entry.sh", os.X_OK))
+        # npm / Magpie tools 包严禁夹带其他 Agent 配置修改器或非 Magpie 打包膨胀物
+        self.assertIn("!gemini_agent/setup_agent.py", pkg["files"])
+        for bloat in (".claude-plugin", ".mcp.json", "skills", "agents", "scripts", "pyproject.toml"):
+            self.assertNotIn(bloat, pkg["files"])
 
-        # 确保可分发清单、技能与子代理定义绝不含本机私人用户名或本地私有路径
+        # 主仓若保留 Claude / Library 插件清单（供 GitHub Library 导入），继续核验其完整性与零隐私泄露
+        if (REPO_ROOT / ".claude-plugin" / "plugin.json").is_file():
+            c_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(c_plugin["name"], "gemini-agent")
+            c_market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+            self.assertEqual(c_market["plugins"][0]["source"], "./")
+            mcp_json = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
+            self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/mcp_entry.sh", mcp_json["mcpServers"]["gemini-agent"]["args"])
+            self.assertTrue(os.access(REPO_ROOT / "scripts" / "mcp_entry.sh", os.X_OK))
+
         for rel in (
             "package.json",
             "index.mjs",
@@ -54,15 +62,28 @@ class TestMagpiePluginPackagingSync(unittest.TestCase):
             "skills/gemini-app-subagent/SKILL.md",
             "agents/gemini-worker.md",
         ):
-            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertNotIn("/Users/", txt, f"Found /Users/ path in {rel}")
-            self.assertNotIn("gmail.com", txt.lower(), f"Found personal email domain in {rel}")
+            target = REPO_ROOT / rel
+            if target.is_file():
+                txt = target.read_text(encoding="utf-8")
+                self.assertNotIn("/Users/", txt, f"Found /Users/ path in {rel}")
+                self.assertNotIn("gmail.com", txt.lower(), f"Found personal email domain in {rel}")
+
+    def test_cli_works_cleanly_when_setup_agent_module_is_absent(self) -> None:
+        with mock.patch.object(cli, "_configure_agents", None):
+            parser = cli.build_parser()
+            ns = parser.parse_args(["doctor", "--json"])
+            self.assertEqual(ns.command, "doctor")
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["setup-agent", "--agent", "claude"])
 
     def test_mcp_entry_shell_starts_and_replies_jsonrpc_from_any_cwd(self) -> None:
+        entry_sh = REPO_ROOT / "scripts" / "mcp_entry.sh"
+        if not entry_sh.is_file():
+            self.skipTest("scripts/mcp_entry.sh not present in trimmed package")
         tmp = Path(tempfile.mkdtemp(prefix="ga-entry-test-", dir="/tmp"))
         try:
             proc = subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts" / "mcp_entry.sh")],
+                ["bash", str(entry_sh)],
                 cwd=str(tmp),
                 input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
                 capture_output=True,
@@ -116,6 +137,8 @@ console.log(JSON.stringify({ ok: true, tools: names }));
         data = json.loads(res.stdout.strip())
         self.assertTrue(data["ok"])
         self.assertEqual(set(data["tools"]), set(SUPPORTED_BRIDGE_TOOLS))
+        self.assertNotIn("dispatch", data["tools"])
+        self.assertNotIn("followup", data["tools"])
 
 
 class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
@@ -208,10 +231,12 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res_payload["ok"])
         self.assertIn(tid, res_payload["result"]["content"])
 
-        with self.assertRaises(ValueError):
-            await execute_bridge_request({"tool": "unknown_tool", "arguments": {}}, config=self.cfg, daemon_client=self.client)
+        # 超过 55s 风险的同步工具 dispatch / followup 已在 Magpie 桥接层硬拒
+        for blocked_sync in ("dispatch", "followup", "unknown_tool"):
+            with self.assertRaises(ValueError):
+                await execute_bridge_request({"tool": blocked_sync, "arguments": {}}, config=self.cfg, daemon_client=self.client)
 
-        # prepare_pool 默认禁用（双端守门），需显式 allow_prepare_pool=True 才放行
+        # prepare_pool 默认禁用（双端守门，统一错误码 12），需显式 allow_prepare_pool=True 才放行
         pp_denied, pp_denied_err = await execute_bridge_request(
             {"tool": "prepare_pool", "arguments": {"dir": str(self.proj), "count": 1}, "caller_id": "claude"},
             config=self.cfg,
@@ -234,47 +259,81 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pp_ok_err)
         self.assertTrue(pp_ok["ok"])
 
-    def test_ax_client_readonly_stale_binary_falls_back_to_private_state_bin(self) -> None:
-        ro_pkg = self.tmp / "ro_pkg"
-        ro_bin_dir = ro_pkg / "bin"
-        ro_bin_dir.mkdir(parents=True)
-        stale_bin = ro_bin_dir / "gemini-agent-ax"
-        stale_bin.write_bytes(b"stale-binary")
-        stale_bin.with_suffix(".sha256").write_text("0000000000000000\n", encoding="utf-8")
-        os.chmod(stale_bin, 0o555)
-        os.chmod(stale_bin.with_suffix(".sha256"), 0o444)
-        os.chmod(ro_bin_dir, 0o555)
-        os.chmod(ro_pkg, 0o555)
+    def test_ax_client_compiles_strictly_inside_private_state_dir(self) -> None:
+        writable_pkg_bin = self.tmp / "writable_pkg" / "bin" / "gemini-agent-ax"
+        writable_pkg_bin.parent.mkdir(parents=True)
+        expected_bin = self.cfg.state_dir / "bin" / "gemini-agent-ax"
+        expected_cache = self.cfg.state_dir / "swift-module-cache"
+        captured_cmds: list[list[str]] = []
 
+        def _fake_swiftc(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            captured_cmds.append(list(cmd))
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(b"compiled-ok")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(ax_client, "DEFAULT_HELPER_BIN", writable_pkg_bin),
+            mock.patch.object(ax_client, "compute_native_source_digest", return_value="freshdigest1234"),
+            mock.patch.object(ax_client, "_matches_host_arch", return_value=True),
+            mock.patch.object(ax_client, "_is_quarantined", return_value=False),
+            mock.patch.object(shutil, "which", return_value="/usr/bin/swiftc"),
+            mock.patch.object(subprocess, "run", side_effect=_fake_swiftc),
+        ):
+            client = ax_client.AXClient(self.cfg)
+            built = client.ensure_binary()
+            self.assertEqual(built, expected_bin)
+            self.assertFalse(writable_pkg_bin.exists(), "must never write binary into package directory")
+            self.assertTrue(expected_bin.is_file())
+            self.assertEqual(os.stat(expected_bin.parent).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(expected_cache).st_mode & 0o777, 0o700)
+
+            self.assertEqual(len(captured_cmds), 1)
+            cache_idx = captured_cmds[0].index("-module-cache-path") + 1
+            self.assertEqual(Path(captured_cmds[0][cache_idx]), expected_cache)
+
+            # 二次调用命中 state_dir 缓存，不重复调用 swiftc
+            built2 = client.ensure_binary()
+            self.assertEqual(built2, expected_bin)
+            self.assertEqual(len(captured_cmds), 1)
+
+    async def test_capabilities_never_spawns_daemon_and_daemon_exits_on_idle(self) -> None:
+        # 1) 在全新未启动 Daemon 的 state_dir 上调用 capabilities，绝不能拉起常驻 daemon.sock
+        fresh_state = self.tmp / "fresh_no_daemon_state"
+        fresh_cfg = AgentConfig(
+            state_dir=fresh_state,
+            guardrails=self.cfg.guardrails,
+            diagnostic_log_dir=self.tmp / "empty_logs",
+            chatinfo_cache_root=self.tmp / "empty_cache",
+            app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
+            daemon_idle_timeout_sec=0.25,
+        )
+        fake_ax = FakeAXClient(str(self.mount))
+        with mock.patch("gemini_agent.scheduler.AXClient", return_value=fake_ax):
+            mcp = AsyncMcpServer(fresh_cfg, caller_id="mcp_probe")
+            res = await mcp._call_tool("capabilities", {})
+            self.assertFalse(res["isError"])
+            body = json.loads(res["content"][0]["text"])
+            self.assertTrue(body["ok"])
+            self.assertFalse(fresh_cfg.socket_path.exists(), "capabilities must not spawn persistent daemon")
+
+        # 2) Daemon 启动后无活跃任务满 daemon_idle_timeout_sec 自动优雅退出并清理 socket
+        idle_sched = TaskScheduler(fresh_cfg, ax_client=fake_ax)  # type: ignore[arg-type]
+        idle_daemon = SupervisorDaemon(fresh_cfg, scheduler=idle_sched)
+        serve_task = asyncio.create_task(idle_daemon.serve_forever())
         try:
-            fallback_bin = self.cfg.state_dir / "bin" / "gemini-agent-ax"
-
-            def _fake_swiftc(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-                out_idx = cmd.index("-o") + 1
-                Path(cmd[out_idx]).write_bytes(b"compiled-ok")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-
-            with (
-                mock.patch.object(ax_client, "DEFAULT_HELPER_BIN", stale_bin),
-                mock.patch.object(ax_client, "compute_native_source_digest", return_value="freshdigest1234"),
-                mock.patch.object(ax_client, "_matches_host_arch", return_value=True),
-                mock.patch.object(ax_client, "_is_quarantined", return_value=False),
-                mock.patch.object(shutil, "which", return_value="/usr/bin/swiftc"),
-                mock.patch.object(subprocess, "run", side_effect=_fake_swiftc),
-            ):
-                client = ax_client.AXClient(self.cfg)
-                built = client.ensure_binary()
-                self.assertEqual(built, fallback_bin)
-                self.assertTrue(fallback_bin.is_file())
-                self.assertEqual(os.stat(fallback_bin.parent).st_mode & 0o777, 0o700)
-                # 二次调用命中已编译缓存，不再触发 swiftc
-                built2 = client.ensure_binary()
-                self.assertEqual(built2, fallback_bin)
+            for _ in range(30):
+                if fresh_cfg.socket_path.exists():
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(fresh_cfg.socket_path.exists())
+            await asyncio.wait_for(serve_task, timeout=2.5)
+            self.assertFalse(fresh_cfg.socket_path.exists())
         finally:
-            os.chmod(ro_pkg, 0o755)
-            os.chmod(ro_bin_dir, 0o755)
-            os.chmod(stale_bin, 0o644)
-            os.chmod(stale_bin.with_suffix(".sha256"), 0o644)
+            if not serve_task.done():
+                await idle_daemon.stop()
+                serve_task.cancel()
 
 
 if __name__ == "__main__":

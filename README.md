@@ -136,7 +136,7 @@ python3 -m gemini_agent.cli pool-reset-quarantine --account <alias> --conv-id <c
 python3 -m gemini_agent.cli guardrails status --json
 python3 -m gemini_agent.cli guardrails reset --json
 
-# Supervisor daemon management (started automatically by CLI/MCP on demand)
+# Supervisor daemon management (started on demand; exits automatically after 15m of idle time with no active tasks)
 python3 -m gemini_agent.cli daemon status --json
 python3 -m gemini_agent.cli daemon stop --json
 ```
@@ -151,8 +151,8 @@ python3 -m gemini_agent.cli daemon stop --json
 | `get_result` | Paginate over the frozen immutable `result.md` snapshot and optional `worktree` patch | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
 | `cancel` | Cancel a background task and attempt an orderly stop in `Gemini.app` | `task_id` |
 | `capabilities` | Read-only environment check, approval mode, guardrail quotas, and observer health | *(none)* |
-| `dispatch` | Synchronous task dispatch with `progressToken` heartbeat support | `dir`, `brief_text`, `timeout`, `isolation` |
-| `followup` | Synchronous follow-up in an existing conversation | `conv_id`, `dir`, `text`, `timeout` |
+| `dispatch` | Synchronous task dispatch with `progressToken` heartbeat *(standalone stdio MCP only; omitted in Magpie `tools` due to 55s `ToolTimeout`)* | `dir`, `brief_text`, `timeout`, `isolation` |
+| `followup` | Synchronous follow-up in an existing conversation *(standalone stdio MCP only)* | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | List active and optional historical tasks for the current caller | `all` |
 
 ### 3. Natural-Language Prompts in Antigravity / Claude Code

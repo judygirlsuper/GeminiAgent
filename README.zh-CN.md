@@ -136,7 +136,7 @@ python3 -m gemini_agent.cli pool-reset-quarantine --account <alias> --conv-id <c
 python3 -m gemini_agent.cli guardrails status --json
 python3 -m gemini_agent.cli guardrails reset --json
 
-# 独立守护进程管理（CLI/MCP 会按需自动拉起，一般无需手动干预）
+# 独立守护进程管理（按需自动拉起，无活跃任务闲置 15 分钟自动优雅退出）
 python3 -m gemini_agent.cli daemon status --json
 python3 -m gemini_agent.cli daemon stop --json
 ```
@@ -151,8 +151,8 @@ python3 -m gemini_agent.cli daemon stop --json
 | `get_result` | 分页读取终态不可变快照（可选附带 `worktree` 补丁） | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
 | `cancel` | 取消任务并尝试有序停止对应 `Gemini.app` 会话 | `task_id` |
 | `capabilities` | 纯只读环境体检、策略状态、护栏配额与观测器健康度 | 无 |
-| `dispatch` | 同步派发并等待终态返回结果（支持 `progressToken` 心跳） | `dir`, `brief_text`, `timeout`, `isolation` |
-| `followup` | 同步在已有会话追问并等待终态返回 | `conv_id`, `dir`, `text`, `timeout` |
+| `dispatch` | 同步派发并等待终态返回结果（仅独立 stdio MCP 提供；Magpie `tools` 因 55s 超时限制仅暴露异步契约） | `dir`, `brief_text`, `timeout`, `isolation` |
+| `followup` | 同步在已有会话追问并等待终态返回（仅独立 stdio MCP 提供） | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | 查看当前调用者的在跑或历史任务列表 | `all` |
 
 ### 3. 在 Antigravity / Claude Code 中用自然语言调用
