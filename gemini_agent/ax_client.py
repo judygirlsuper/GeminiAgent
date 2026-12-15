@@ -75,6 +75,14 @@ class AXClient:
             return self.config.helper_bin_override
 
         bin_path = DEFAULT_HELPER_BIN
+        # 插件在只读目录安装时回退到用户私有状态目录编译辅助二进制
+        if not bin_path.is_file():
+            try:
+                bin_path.parent.mkdir(parents=True, exist_ok=True)
+                if not os.access(str(bin_path.parent), os.W_OK):
+                    bin_path = self.config.state_dir / "bin" / "gemini-agent-ax"
+            except OSError:
+                bin_path = self.config.state_dir / "bin" / "gemini-agent-ax"
         digest_file = bin_path.with_suffix(".sha256")
         expected_digest = compute_native_source_digest()
 

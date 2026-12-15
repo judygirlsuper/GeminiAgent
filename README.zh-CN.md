@@ -75,6 +75,26 @@ python3 -m gemini_agent.cli setup-agent --agent claude --uninstall --json
 
 写入后会为各宿主自动注入独立且稳定的 `GEMINI_AGENT_CALLER_ID`（如 `mcp_antigravity`、`mcp_claude`）。配置完成后，在对应宿主中重载 MCP 服务器（或重启会话）即可生效。
 
+### 4b. 作为 Magpie 插件安装（支持 Discover / Library 双通道）
+`GeminiAgent` 已同时适配 **Magpie `tools` 插件规范**（`package.json` + `index.mjs`，零第三方 JS 依赖）与 **标准 Claude / Magpie Library 插件规范**（`.claude-plugin/plugin.json` + `.mcp.json` + `skills/` + `agents/`）：
+
+```bash
+# 方式 A：作为 Magpie Tools 插件安装（通过 /mcp/magpie/tools 自动提供给所有已接入 Agent）
+magpie plugin add github:judygirlsuper/GeminiAgent
+# 若已上架 npm / magpie-community Discover 市场后，也可直接安装：
+# magpie plugin add gemini-app-subagent
+
+# 方式 B：导入到 Magpie Library（一次性打包同步 MCP + 编排 Skill + 隔离 Subagent）
+magpie library plugin import judygirlsuper/GeminiAgent
+# 或先只导入库、再按项目目录按需开启：
+magpie library plugin import judygirlsuper/GeminiAgent agents=none
+magpie library project plugin on . gemini-agent
+```
+
+在 Magpie 桌面端界面中，也可以进入 **Library › Claude plugins**，直接粘贴 `judygirlsuper/GeminiAgent`（或完整 GitHub 仓库地址）一键安装并在线拉取更新。
+
+> **防冲突提示**：如果此前已经用 `setup-agent` 给宿主写入过手动配置，改由 Magpie 统一管理前建议先执行 `setup-agent --agent <宿主> --uninstall` 清理旧配置。
+
 ### 5. 为项目预建后台专属槽位（每个项目首次执行一次）
 ```bash
 python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json

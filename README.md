@@ -75,6 +75,26 @@ python3 -m gemini_agent.cli setup-agent --agent claude --uninstall --json
 
 Each host receives a stable `GEMINI_AGENT_CALLER_ID` (such as `mcp_antigravity` or `mcp_claude`). Reload MCP servers (or restart your host session) to activate.
 
+### 4b. Install via Magpie (`usemagpie.ai`) or Claude Code Plugin
+`GeminiAgent` ships both a **Magpie `tools` plugin** (`package.json` + `index.mjs`, zero npm runtime dependencies) and a **standard Claude / Magpie Library Plugin** (`.claude-plugin/plugin.json` + `.mcp.json` + `skills/` + `agents/`):
+
+```bash
+# Option A: Install as a Magpie Tools plugin (exposes tools to every Magpie-managed agent via /mcp/magpie/tools)
+magpie plugin add github:judygirlsuper/GeminiAgent
+# Or once published / listed in magpie-community Discover:
+# magpie plugin add gemini-app-subagent
+
+# Option B: Import into Magpie Library (distributes MCP server + Skill + Subagent together)
+magpie library plugin import judygirlsuper/GeminiAgent
+# Or import into Library without enabling globally, then enable per project:
+magpie library plugin import judygirlsuper/GeminiAgent agents=none
+magpie library project plugin on . gemini-agent
+```
+
+In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygirlsuper/GeminiAgent` (or `https://github.com/judygirlsuper/GeminiAgent`) to install and check updates with one click.
+
+> **Avoid duplicate registration**: If you previously ran `setup-agent` manually, run `setup-agent --agent <host> --uninstall` before enabling the same host via Magpie.
+
 ### 5. Pre-Create a Dedicated Background Slot (Once per Project)
 ```bash
 python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json

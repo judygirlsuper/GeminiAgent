@@ -401,7 +401,15 @@ class DaemonClient:
         if await self.ping(timeout_sec=1.5) is not None:
             return
         self.config.ensure_dirs()
+        pkg_root = str(Path(__file__).resolve().parent.parent)
         env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        if existing_pp:
+            parts = [p for p in existing_pp.split(os.pathsep) if p]
+            if pkg_root not in parts:
+                env["PYTHONPATH"] = os.pathsep.join([pkg_root, *parts])
+        else:
+            env["PYTHONPATH"] = pkg_root
         env["GEMINI_AGENT_STATE_DIR"] = str(self.config.state_dir)
         if self.config.helper_bin_override is not None:
             env["GEMINI_AGENT_HELPER_BIN"] = str(self.config.helper_bin_override)
