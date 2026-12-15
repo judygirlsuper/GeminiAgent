@@ -8,7 +8,20 @@ import Foundation
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 let tStart = CFAbsoluteTimeGetCurrent()
 
-func detectResponsibleHostApp() -> String {
+func sanitizeHostAppEnvHint(_ raw: String?) -> String {
+    guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+        return ""
+    }
+    let base = URL(fileURLWithPath: s).lastPathComponent
+    let cleaned = String(base.unicodeScalars.filter { $0.value >= 0x20 && $0.value < 0x7F })
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.isEmpty || cleaned.lowercased().hasPrefix("python") {
+        return ""
+    }
+    return String(cleaned.prefix(64))
+}
+
+func detectResponsibleHostApp(envHint: String? = ProcessInfo.processInfo.environment["GEMINI_AGENT_HOST_APP"]) -> String {
     var curPid = getppid()
     var outermostApp = ""
     var fallbackProc = ""
@@ -47,6 +60,12 @@ func detectResponsibleHostApp() -> String {
         if nextPid == curPid || nextPid <= 1 { break }
         curPid = nextPid
     }
+    if !outermostApp.isEmpty && !outermostApp.lowercased().hasPrefix("python") {
+        return outermostApp
+    }
+    // 若常驻守护进程已通过 start_new_session 脱离会话被 PID 1 收养（父链仅剩 Python.app），回退至启动时记录的宿主提示
+    let hint = sanitizeHostAppEnvHint(envHint)
+    if !hint.isEmpty { return hint }
     if !outermostApp.isEmpty { return outermostApp }
     return fallbackProc.isEmpty ? "Host App (e.g. Magpie.app / Terminal)" : fallbackProc
 }
@@ -295,6 +314,12 @@ func dispatchCommand() -> JSONResult {
         }
         if detectResponsibleHostApp().isEmpty {
             failures.append("host_app_detect_empty")
+        }
+        if sanitizeHostAppEnvHint("/Applications/Magpie.app") != "Magpie.app" {
+            failures.append("host_app_env_hint_parse")
+        }
+        if !sanitizeHostAppEnvHint("Python.app").isEmpty {
+            failures.append("host_app_env_hint_skip_python")
         }
 
         let passed = failures.isEmpty

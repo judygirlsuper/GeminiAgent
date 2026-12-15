@@ -66,15 +66,21 @@ async def _handle_manage_pool(
     *,
     cfg: AgentConfig,
     client: DaemonClient,
-    allow_ui_setup: bool,
+    allow_rename_slot: bool,
+    remaining_budget_sec: float = 45.0,
 ) -> tuple[dict[str, Any], bool]:
     action = _require_str(args, "action").strip()
     if action not in MANAGE_POOL_ACTIONS:
         raise ValueError(f"Parameter `action` must be one of {sorted(MANAGE_POOL_ACTIONS)}.")
 
     raw_dir = args.get("dir")
+    if raw_dir is not None and not isinstance(raw_dir, str):
+        raise ValueError("Parameter `dir` must be a string when provided.")
     cproj = canonical_path(raw_dir) if isinstance(raw_dir, str) and raw_dir.strip() else None
+
     raw_acct = args.get("account_alias")
+    if raw_acct is not None and not isinstance(raw_acct, str):
+        raise ValueError("Parameter `account_alias` must be a string when provided.")
     acct = raw_acct.strip() if isinstance(raw_acct, str) and raw_acct.strip() else None
 
     if action == "list":
@@ -206,8 +212,8 @@ async def _handle_manage_pool(
             "message": "Slot unquarantined and marked available.",
         }, False
 
-    # action == "rename_slot"
-    if not allow_ui_setup:
+    # action == "rename_slot"（严格仅受 allowPreparePool 控制，与文案保持 100% 一致）
+    if not allow_rename_slot:
         return {
             "ok": False,
             "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
@@ -216,11 +222,12 @@ async def _handle_manage_pool(
         }, True
     conv_id = _require_str(args, "conv_id").strip()
     new_name = _require_str(args, "name").strip()
+    rpc_to = max(5.0, min(45.0, remaining_budget_sec))
     if await client.ping(timeout_sec=1.0) is not None:
         resp = await client.call(
             "rename_slot",
             {"conv_id": conv_id, "name": new_name, "account_alias": acct or ""},
-            timeout_sec=45.0,
+            timeout_sec=rpc_to,
             auto_start=False,
         )
     else:
@@ -244,9 +251,19 @@ async def execute_bridge_request(
 ) -> tuple[dict[str, Any], bool]:
     """执行单次桥接工具调用，返回 (结构化载荷, is_error)。
 
-    若在 submit / submit_followup 刚向 Daemon 创建任务但桥接进程尚未写回响应时遭遇 SIGTERM/abort，
-    自动向 Daemon 补发 cancel 回收该任务；若任务已落库且正处于 wait_seconds 等待窗口，仅结束等待不误杀后台任务。
+    在 submit / submit_followup 调用被外部 SIGTERM/abort 取消（调用方已放弃接收 task_id）时，
+    无论取消发生在提交竞态窗还是 wait_seconds 等待窗，均通过 submitted_ev 精准回收已落库任务，彻底杜绝无主孤儿任务。
+    同时在入口处实施统一总预算封顶（默认 45s），确保冷编译 + autoPrepareSlot + wait_seconds 叠加也绝不突破 Magpie 55s ToolTimeout。
     """
+    t_entry = time.monotonic()
+    total_budget = max(
+        5.0,
+        min(50.0, float(os.environ.get("GEMINI_AGENT_BRIDGE_BUDGET_SEC", "45.0") or "45.0")),
+    )
+
+    def _remaining_budget() -> float:
+        return max(0.0, total_budget - (time.monotonic() - t_entry))
+
     if not isinstance(req, dict):
         raise ValueError("Bridge request must be a JSON object.")
     tool_name = req.get("tool")
@@ -299,10 +316,14 @@ async def execute_bridge_request(
         mp_action = _require_str(args, "action").strip()
         if mp_action not in MANAGE_POOL_ACTIONS:
             raise ValueError(f"Parameter `action` must be one of {sorted(MANAGE_POOL_ACTIONS)}.")
+        if args.get("dir") is not None and not isinstance(args.get("dir"), str):
+            raise ValueError("Parameter `dir` must be a string when provided.")
+        if args.get("account_alias") is not None and not isinstance(args.get("account_alias"), str):
+            raise ValueError("Parameter `account_alias` must be a string when provided.")
         if mp_action == "unquarantine":
             _require_str(args, "conv_id")
         elif mp_action == "rename_slot":
-            if not allow_ui_setup:
+            if not allow_prepare_pool:
                 return {
                     "ok": False,
                     "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
@@ -329,8 +350,9 @@ async def execute_bridge_request(
                     "reason": spawn_info.get("reason") or "build_failed",
                     "error": str(spawn_info.get("error") or "Failed to compile native Swift AX helper."),
                 }, True
-            warmup_budget = float(os.environ.get("GEMINI_AGENT_BRIDGE_BUILD_WAIT_SEC", "35.0") or "35.0")
-            deadline = time.monotonic() + max(0.2, min(45.0, warmup_budget))
+            warmup_raw = float(os.environ.get("GEMINI_AGENT_BRIDGE_BUILD_WAIT_SEC", "35.0") or "35.0")
+            warmup_cap = min(warmup_raw, max(0.2, _remaining_budget() - 10.0))
+            deadline = time.monotonic() + max(0.2, min(45.0, warmup_cap))
             while time.monotonic() < deadline:
                 if ax.is_binary_ready():
                     break
@@ -373,27 +395,35 @@ async def execute_bridge_request(
                     "building_native_helper": True,
                     "retry_after_sec": 45,
                     "error": (
-                        "First-run Swift AX helper compilation is warming up in the background inside private "
-                        "state_dir (0700) so this call stays under Magpie's 55s ToolTimeout. Please retry in ~45s."
+                        "First-run Swift AX helper compilation is warming up in the background (~30-60s one-time build "
+                        "cached inside private state_dir 0700; subsequent calls take <1s) so this call stays under "
+                        "Magpie's 55s ToolTimeout. Please retry in ~45s."
                     ),
                 }, True
 
     if tool_name == "prepare_pool":
         project_dir = _require_str(args, "dir")
-        # 严格限制单次建槽数量为 1，并控制总 RPC 超时在 50s 内以适配 Magpie 55s ToolTimeout
+        # 严格限制单次建槽数量为 1，并按入口剩余总预算封顶超时以适配 Magpie 55s ToolTimeout
         count = _optional_int(args, "count", 1, lo=1, hi=1)
         raw_name = args.get("name")
         if raw_name is not None and not isinstance(raw_name, str):
             raise ValueError("Parameter `name` must be a string.")
+        prep_to = max(5.0, min(48.0, _remaining_budget()))
         resp = await client.call(
             "prepare_pool",
             {"project_dir": project_dir, "count": count, "name": (raw_name or "").strip()},
-            timeout_sec=50.0,
+            timeout_sec=prep_to,
         )
         return resp, not bool(resp.get("ok"))
 
     if tool_name == "manage_pool":
-        return await _handle_manage_pool(args, cfg=cfg, client=client, allow_ui_setup=allow_ui_setup)
+        return await _handle_manage_pool(
+            args,
+            cfg=cfg,
+            client=client,
+            allow_rename_slot=allow_prepare_pool,
+            remaining_budget_sec=_remaining_budget(),
+        )
 
     server = AsyncMcpServer(cfg, daemon_client=client, caller_id=caller_id)
     plugin_opts = {
@@ -401,40 +431,63 @@ async def execute_bridge_request(
         "auto_prepare_slot": auto_prepare_slot,
     }
 
+    def _cap_wait_args(raw_call_args: dict[str, Any], reserve_headroom_sec: float = 8.0) -> dict[str, Any]:
+        req_w = _optional_number(raw_call_args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
+        if req_w <= 0.0:
+            return raw_call_args
+        capped = round(max(0.0, min(req_w, _remaining_budget() - reserve_headroom_sec)), 2)
+        if capped == req_w:
+            return raw_call_args
+        out_a = dict(raw_call_args)
+        out_a["wait_seconds"] = capped
+        return out_a
+
     async def _run_submit_with_abort_guard(call_args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         submitted_tids: list[str] = []
+        submitted_ev = asyncio.Event()
+
+        def _on_sub(tid: str) -> None:
+            submitted_tids.append(tid)
+            submitted_ev.set()
+
         call_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
             server._call_tool(
                 tool_name,
-                call_args,
-                on_submitted=submitted_tids.append,
+                _cap_wait_args(call_args),
+                on_submitted=_on_sub,
                 plugin_options=plugin_opts,
             )
         )
         try:
             res = await asyncio.shield(call_task)
         except asyncio.CancelledError:
-            # 若任务已合法落库拿到 task_id（说明正在 wait_seconds 等待窗口中被取消），仅结束等待不误杀后台任务；
-            # 若尚未拿到 task_id（取消发生在 submit RPC 竞态窗），补发 cancel 防止产生无主孤儿任务。
-            if not submitted_tids:
+            # 外部 abort 意味着调用方已丢弃本次请求响应（永远拿不到 task_id）：
+            # 若提交尚在飞行竞态窗，最多等待 0.8s 盯住 submitted_ev（不受 25s wait_task 阻塞），
+            # 一旦确认任务已落库产生 tid，立即取消本地等待协程并向 Daemon 补发 cancel 彻底杜绝孤儿任务！
+            if not submitted_ev.is_set():
                 try:
-                    done_res = await asyncio.wait_for(asyncio.shield(call_task), timeout=0.8)
-                    payload_c = _extract_payload(done_res, bool(done_res.get("isError", False)))
-                    tid = str(payload_c.get("task_id") or "")
-                    if tid:
-                        await client.call("cancel", {"task_id": tid, "caller_id": caller_id}, timeout_sec=1.0, auto_start=False)
+                    await asyncio.wait_for(submitted_ev.wait(), timeout=0.8)
                 except Exception:
                     pass
-            else:
+            if not call_task.done():
                 call_task.cancel()
+            if submitted_tids:
+                try:
+                    await client.call(
+                        "cancel",
+                        {"task_id": submitted_tids[0], "caller_id": caller_id},
+                        timeout_sec=1.5,
+                        auto_start=False,
+                    )
+                except Exception:
+                    pass
             raise
         is_err = bool(res.get("isError", False))
         return _extract_payload(res, is_err), is_err
 
     if tool_name in {"submit", "submit_followup"}:
-        t_begin = time.monotonic()
         payload, is_error = await _run_submit_with_abort_guard(args)
-        # 若显式开启了 autoPrepareSlot=true，且新任务因已授权目录尚无槽位(no_slots)失败，自动建 1 槽并重试一次
+        # 若显式开启了 autoPrepareSlot=true，且新任务因已授权目录尚无槽位(no_slots)失败，在剩余总预算充足时自动建 1 槽并重试一次
         if (
             tool_name == "submit"
             and auto_prepare_slot
@@ -442,28 +495,33 @@ async def execute_bridge_request(
             and int(payload.get("code") or 0) == int(ExitCode.UNMOUNTED_OR_NO_SLOT)
             and payload.get("slot_status") == "no_slots"
         ):
+            rem_for_prep = _remaining_budget()
+            if rem_for_prep < 14.0:
+                short_budget = dict(payload)
+                short_budget["auto_prepare_deferred"] = True
+                short_budget["error"] = (
+                    str(payload.get("error") or "")
+                    + " (First-run warmup consumed most of this call's 55s timeout budget; retry submit once now to auto-prepare the slot.)"
+                ).strip()
+                return short_budget, True
             prep_resp = await client.call(
                 "prepare_pool",
                 {"project_dir": args["dir"], "count": 1, "name": ""},
-                timeout_sec=35.0,
+                timeout_sec=min(30.0, rem_for_prep - 5.0),
             )
             if not prep_resp.get("ok"):
                 err_out = dict(prep_resp)
                 err_out["auto_prepare_attempted"] = True
                 return err_out, True
-            elapsed = time.monotonic() - t_begin
-            retry_args = dict(args)
-            orig_wait = _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
-            if orig_wait > 0.0:
-                retry_args["wait_seconds"] = round(max(0.0, min(orig_wait, 40.0 - elapsed)), 2)
-            payload, is_error = await _run_submit_with_abort_guard(retry_args)
+            payload, is_error = await _run_submit_with_abort_guard(args)
             created_list = prep_resp.get("created") or []
             if created_list:
                 payload = dict(payload)
                 payload["auto_prepared_slot"] = created_list[0]
         return payload, is_error
 
-    res = await server._call_tool(tool_name, args, plugin_options=plugin_opts)
+    eff_args = _cap_wait_args(args, reserve_headroom_sec=6.0) if tool_name == "get_task" else args
+    res = await server._call_tool(tool_name, eff_args, plugin_options=plugin_opts)
     is_error = bool(res.get("isError", False))
     payload = _extract_payload(res, is_error)
     return payload, is_error

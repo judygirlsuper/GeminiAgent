@@ -30,6 +30,32 @@ SWIFT_SOURCES = (
     "Main.swift",
 )
 
+_MACOS_TOOLCHAIN_SWIFTC_CANDIDATES = (
+    "/var/db/xcode_select_link/usr/bin/swiftc",
+    "/Library/Developer/CommandLineTools/usr/bin/swiftc",
+    "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/swiftc",
+)
+
+
+def resolve_working_swiftc() -> Optional[str]:
+    """解析真正可用的 swiftc 路径（避免未安装 Xcode CLT 时 /usr/bin/swiftc xcselect 占位桩假阳性并触发系统弹窗）。"""
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        return None
+    if sys.platform != "darwin" or os.path.normpath(swiftc) != "/usr/bin/swiftc":
+        return swiftc
+    dev_dir = os.environ.get("DEVELOPER_DIR", "").strip()
+    if dev_dir:
+        cand = Path(dev_dir) / "usr" / "bin" / "swiftc"
+        cand_tc = Path(dev_dir) / "Toolchains" / "XcodeDefault.xctoolchain" / "usr" / "bin" / "swiftc"
+        if cand.is_file() or cand_tc.is_file():
+            return swiftc
+    for raw_cand in _MACOS_TOOLCHAIN_SWIFTC_CANDIDATES:
+        if os.path.isfile(raw_cand):
+            return swiftc
+    return None
+
 
 def compute_native_source_digest() -> str:
     h = hashlib.sha256()
@@ -71,6 +97,7 @@ class AXClient:
 
     def __init__(self, config: AgentConfig):
         self.config = config
+        self._bg_proc: Optional[subprocess.Popen[bytes]] = None
 
     def _target_binary_path(self) -> Path:
         if self.config.helper_bin_override is not None:
@@ -114,6 +141,15 @@ class AXClient:
     def _is_pid_alive(pid: Any) -> bool:
         if not isinstance(pid, int) or pid <= 1:
             return False
+        # 若该 PID 是当前进程的直接子进程且已退出，非阻塞回收其僵尸态并立即判定为已终止
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
         try:
             os.kill(pid, 0)
             return True
@@ -123,7 +159,12 @@ class AXClient:
             return False
 
     def read_build_status(self) -> Optional[dict[str, Any]]:
-        """只读读取私有 state_dir 下的原生助手编译状态。"""
+        """只读读取私有 state_dir 下的原生助手编译状态（顺带回收本实例持有的已退出后台编译子进程）。"""
+        if self._bg_proc is not None:
+            try:
+                self._bg_proc.poll()
+            except Exception:
+                pass
         p = self._build_status_path()
         if not p.is_file() or p.is_symlink():
             return None
@@ -133,8 +174,11 @@ class AXClient:
             return None
         if not isinstance(data, dict):
             return None
-        if data.get("state") == "building" and "pid" in data:
-            data["process_alive"] = self._is_pid_alive(data.get("pid"))
+        if data.get("state") == "building":
+            if "pid" in data:
+                data["process_alive"] = self._is_pid_alive(data.get("pid"))
+            elif self._bg_proc is not None:
+                data["process_alive"] = self._bg_proc.poll() is None
         return data
 
     def is_binary_ready(self) -> bool:
@@ -158,7 +202,7 @@ class AXClient:
         """启动受 flock 单实例锁保护的后台编译进程，防止首次冷模块缓存在 55s 工具超时下中断。"""
         if self.is_binary_ready():
             return {"started": False, "ready": True}
-        if not shutil.which("swiftc"):
+        if not resolve_working_swiftc():
             msg = "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
             self._write_build_status("failed", reason="missing_swiftc", error=msg)
             return {"started": False, "ready": False, "failed": True, "reason": "missing_swiftc", "error": msg}
@@ -170,6 +214,8 @@ class AXClient:
                 return {"started": True, "ready": False, "already_running": True, "pid": cur_status.get("pid")}
 
         ensure_private_dir(self.config.state_dir, 0o700)
+        # 必须在 Popen 之前写入初始 building 状态，由子进程接管更新 pid/ready/failed，绝不在 Popen 之后覆盖子进程状态！
+        self._write_build_status("building")
         env = os.environ.copy()
         pkg_root = str(PACKAGE_ROOT)
         existing_pp = env.get("PYTHONPATH", "")
@@ -181,13 +227,15 @@ class AXClient:
             env["PYTHONPATH"] = pkg_root
         env["GEMINI_AGENT_STATE_DIR"] = str(self.config.state_dir)
         bg_code = (
+            "import os; "
             "from gemini_agent.ax_client import AXClient; "
             "from gemini_agent.config import AgentConfig; "
             "ax = AXClient(AgentConfig.load()); "
             "\ntry:\n"
+            "    ax._write_build_status('building', pid=os.getpid())\n"
             "    ax.ensure_binary()\n"
             "except Exception as exc:\n"
-            "    ax._write_build_status('failed', reason='compile_failed', error=str(exc))\n"
+            "    ax._write_build_status('failed', reason='compile_failed', error=str(exc), pid=os.getpid())\n"
             "    raise\n"
         )
         proc = subprocess.Popen(
@@ -198,7 +246,7 @@ class AXClient:
             start_new_session=True,
             env=env,
         )
-        self._write_build_status("building", pid=proc.pid)
+        self._bg_proc = proc
         return {"started": True, "ready": False, "pid": proc.pid}
 
     def ensure_binary(self) -> Path:
@@ -241,7 +289,7 @@ class AXClient:
                 if _up_to_date(bin_path):
                     self._write_build_status("ready")
                     return bin_path
-                swiftc = shutil.which("swiftc")
+                swiftc = resolve_working_swiftc()
                 if not swiftc:
                     msg = "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
                     self._write_build_status("failed", reason="missing_swiftc", error=msg)
@@ -279,8 +327,12 @@ class AXClient:
                         raise RuntimeError(msg)
                     os.chmod(tmp_bin, 0o700)
                     os.replace(str(tmp_bin), str(bin_path))
-                    digest_file.write_text(expected_digest + "\n", encoding="utf-8")
-                    os.chmod(digest_file, 0o600)
+                    atomic_write_bytes(
+                        digest_file,
+                        (expected_digest + "\n").encode("utf-8"),
+                        mode=0o600,
+                        private_parent=True,
+                    )
                     self._write_build_status("ready")
                 finally:
                     if tmp_bin.exists():
@@ -349,7 +401,7 @@ class AXClient:
             data = {
                 "ok": res.returncode == 0,
                 "code": res.returncode,
-                "error": (res.stderr or raw or f"helper 异常退出（code={res.returncode}）").strip(),
+                "error": (res.stderr or raw or f"Native helper exited unexpectedly (code={res.returncode}).").strip(),
             }
         return res.returncode, data
 

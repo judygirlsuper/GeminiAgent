@@ -161,7 +161,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
           required: ["action"],
         },
         async execute(input, execCtx) {
-          if (input?.action === "rename_slot" && !allowUiSetup()) {
+          if (input?.action === "rename_slot" && !allowPreparePool()) {
             throw new GeminiAgentToolError(RENAME_SLOT_DISABLED_RESULT)
           }
           return await invokeBridge("manage_pool", input, execCtx, ctx, bridgeFlags())

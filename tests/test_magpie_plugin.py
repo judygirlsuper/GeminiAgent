@@ -679,6 +679,267 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mp_list["slots_count"], 0)
         self.assertFalse(nd_cfg.socket_path.exists(), "manage_pool list must not spawn daemon")
 
+    async def test_audit_p1_p2_regressions(self) -> None:
+        """全面回归验证审核指出的 P1-1..P1-5 与 P2-1..P2-4 边界场景。"""
+        import time as _time
+        from gemini_agent.mcp_server import build_capabilities_checklist
+        from gemini_agent.models import SlotState, TaskRecord
+        from gemini_agent.protocol import freeze_immutable_snapshot
+        from gemini_agent.scheduler import evaluate_slot_preflight
+
+        # 1) P1-1: macOS /usr/bin/swiftc xcselect 占位桩存在但无真实 CLT/Xcode swiftc 时，resolve_working_swiftc 返回 None（零弹窗）
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(shutil, "which", return_value="/usr/bin/swiftc"),
+            mock.patch.dict(os.environ, {"DEVELOPER_DIR": ""}, clear=False),
+            mock.patch.object(os.path, "isfile", return_value=False),
+        ):
+            self.assertIsNone(ax_client.resolve_working_swiftc())
+
+        # 2) P1-2: 后台编译子进程异常退出后，read_build_status 能自动回收僵尸子进程并将 process_alive 置为 False
+        z_cfg = AgentConfig(
+            state_dir=self.tmp / "zombie_check_state",
+            guardrails=self.cfg.guardrails,
+            diagnostic_log_dir=self.tmp / "empty_logs",
+            chatinfo_cache_root=self.tmp / "empty_cache",
+            app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
+        )
+        z_ax = ax_client.AXClient(z_cfg)
+        fast_exit_proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+        z_ax._bg_proc = fast_exit_proc
+        z_ax._write_build_status("building", pid=fast_exit_proc.pid)
+        for _ in range(30):
+            st_z = z_ax.read_build_status()
+            if st_z and st_z.get("process_alive") is False:
+                break
+            await asyncio.sleep(0.05)
+        self.assertIsNotNone(st_z)
+        self.assertFalse(st_z["process_alive"])  # type: ignore[index]
+
+        # 3) P1-3: wait_seconds 命中 PARTIAL 终态（exit_code=0）不得篡改为 INTERNAL_ERROR，且必须保留内联 result
+        cid_p = "sidebar.conversation.c_partial111111111"
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id=cid_p,
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            display_name="[GA] proj",
+        )
+        snap_res, _ = freeze_immutable_snapshot(
+            snapshots_root=self.cfg.snapshots_dir,
+            task_id="task_partial_demo",
+            attempt_id="att_partial_demo",
+            result_text="partial report payload\n",
+            receipt_data={"state": "partial", "exit_code": 0, "protocol_delivered": True, "conv_id": cid_p, "error": "missing heading"},
+            patch_bytes=None,
+            max_result_bytes=self.cfg.guardrails.max_result_bytes,
+            max_patch_bytes=self.cfg.guardrails.max_patch_bytes,
+        )
+        self.scheduler.store.create_task(
+            TaskRecord(
+                task_id="task_partial_demo",
+                attempt_id="att_partial_demo",
+                caller_id="magpie_claude",
+                account_alias="user1",
+                canonical_mount=str(self.mount),
+                canonical_project=str(self.proj),
+                conv_id=cid_p,
+                state=TaskState.PARTIAL,
+                protocol_delivered=True,
+                quality_passed=False,
+                exit_code=0,
+                error="quality_gate_missing_sections",
+                result_snapshot_path=str(snap_res),
+                created_at=_time.time(),
+                finished_at=_time.time(),
+            )
+        )
+        mcp_srv = AsyncMcpServer(self.cfg, daemon_client=self.client, caller_id="magpie_claude")
+        enriched_p, err_p = await mcp_srv._wait_and_enrich_submit_result(
+            {"ok": True, "code": 0, "task_id": "task_partial_demo", "conv_id": cid_p, "state": "queued"},
+            wait_seconds=2.0,
+            isolation="none",
+        )
+        self.assertFalse(err_p, enriched_p)
+        self.assertTrue(enriched_p["ok"])
+        self.assertTrue(enriched_p["completed"])
+        self.assertEqual(enriched_p["state"], TaskState.PARTIAL.value)
+        self.assertEqual(enriched_p["exit_code"], 0)
+        self.assertIn("partial report payload", enriched_p["result"]["content"])
+        self.assertIn("quality_gate", enriched_p["warning"])
+
+        # 4) P1-4: 带 wait_seconds > 0 时，abort 发生在 submit RPC 返回前的飞行竞态窗，也必须通过 submitted_ev 精准补发 cancel 消除孤儿任务
+        self.fake_ax.write_delay_sec = 0.6
+        orig_call = self.client.call
+
+        async def _delayed_submit_call(method: str, params: object = None, **kw: object) -> dict[str, object]:
+            if method == "submit":
+                await asyncio.sleep(0.18)
+            return await orig_call(method, params, **kw)  # type: ignore[arg-type]
+
+        try:
+            with mock.patch.object(self.client, "call", side_effect=_delayed_submit_call):
+                bridge_task = asyncio.create_task(
+                    execute_bridge_request(
+                        {
+                            "tool": "submit",
+                            "arguments": {"dir": str(self.proj), "brief_text": "abort race test", "wait_seconds": 25},
+                            "caller_id": "abort_tester",
+                        },
+                        config=self.cfg,
+                        daemon_client=self.client,
+                    )
+                )
+                await asyncio.sleep(0.05)  # 此时 submit 尚在 0.18s 飞行中，submitted_tids 为空
+                bridge_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await bridge_task
+
+            aborted_tasks = self.scheduler.store.list_tasks(
+                caller_id="magpie_abort_tester",
+                allow_all_callers=False,
+                include_terminal=True,
+                limit=5,
+            )
+            self.assertEqual(len(aborted_tasks), 1)
+            self.assertEqual(aborted_tasks[0].state, TaskState.CANCELLED)
+        finally:
+            self.fake_ax.write_delay_sec = 0.05
+
+        # 5) P1-5: 预算紧迫时 autoPrepareSlot 安全延迟（绝不突破 55s 超时），且未授权目录绝不误触发 prepare_pool
+        budget_proj = self.mount / "tight_budget_proj"
+        budget_proj.mkdir()
+        with mock.patch.dict(os.environ, {"GEMINI_AGENT_BRIDGE_BUDGET_SEC": "8.0"}, clear=False):
+            def_res, def_err = await execute_bridge_request(
+                {
+                    "tool": "submit",
+                    "arguments": {"dir": str(budget_proj), "brief_text": "tight budget", "wait_seconds": 25},
+                    "caller_id": "claude",
+                    "auto_prepare_slot": True,
+                },
+                config=self.cfg,
+                daemon_client=self.client,
+            )
+        self.assertTrue(def_err)
+        self.assertTrue(def_res.get("auto_prepare_deferred"))
+        self.assertEqual(self.scheduler.store.list_slots(canonical_project=str(budget_proj)), [])
+
+        # 未授权目录（resolve_mount 返回 code=13 且无 slot_status）即使开启 auto_prepare_slot=True 也绝不触发 prepare_pool
+        unauth_dir = self.tmp / "outside_unmounted_dir"
+        unauth_dir.mkdir()
+        prep_calls_before = [c for c in self.fake_ax.calls if c[0] == "prepare-slot"]
+        with mock.patch.object(
+            self.fake_ax,
+            "resolve_mount",
+            return_value=(13, {"ok": False, "code": 13, "error": "Target directory is not authorized in Gemini.app."}),
+        ):
+            unauth_res, unauth_err = await execute_bridge_request(
+                {
+                    "tool": "submit",
+                    "arguments": {"dir": str(unauth_dir), "brief_text": "unauth"},
+                    "caller_id": "claude",
+                    "auto_prepare_slot": True,
+                },
+                config=self.cfg,
+                daemon_client=self.client,
+            )
+        self.assertTrue(unauth_err)
+        self.assertIsNone(unauth_res.get("slot_status"))
+        self.assertEqual(len([c for c in self.fake_ax.calls if c[0] == "prepare-slot"]), len(prep_calls_before))
+
+        # 6) P2-1 / P2-2 / P2-3: checklist 边界、rename_slot 仅认 allow_prepare_pool、参数校验与预检状态对齐
+        ck_ax_fail = build_capabilities_checklist(
+            {"sqlite": {"ok": True}, "swiftc": {"ok": True}, "ax_helper": {"ok": False, "error": "helper binary corrupted"}},
+            {"circuit_open": False},
+        )
+        self.assertFalse(ck_ax_fail["ready"])
+        self.assertTrue(any("helper binary corrupted" in s for s in ck_ax_fail["next_steps"]))
+        self.assertFalse(any("Sign in to a single active account" in s for s in ck_ax_fail["next_steps"]))
+
+        ck_retired = build_capabilities_checklist(
+            {
+                "sqlite": {"ok": True},
+                "swiftc": {"ok": True},
+                "ax_helper": {
+                    "ok": True,
+                    "trusted": True,
+                    "gemini_installed": True,
+                    "gemini_running": True,
+                    "main_window_available": True,
+                    "sidebar_visible": True,
+                    "account_state": "resolved",
+                    "connected_folders": [],
+                },
+                "slots_count": 2,
+                "slots_by_state": {"retired": 2},
+            },
+            {"circuit_open": False},
+        )
+        self.assertTrue(ck_retired["ready"])
+        self.assertEqual(ck_retired["checks"]["connected_folders_count"], 0)
+        self.assertTrue(any("Connect at least one workspace" in s for s in ck_retired["next_steps"]))
+        self.assertTrue(any("retired" in s for s in ck_retired["next_steps"]))
+
+        # auto_prepare_slot=True 但 allow_prepare_pool=False 时，rename_slot 仍被拒；allow_prepare_pool=True 时放行
+        ren_auto_only, ren_ao_err = await execute_bridge_request(
+            {
+                "tool": "manage_pool",
+                "arguments": {"action": "rename_slot", "conv_id": cid_p, "name": "[GA] new"},
+                "caller_id": "claude",
+                "auto_prepare_slot": True,
+                "allow_prepare_pool": False,
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertTrue(ren_ao_err)
+        self.assertEqual(ren_auto_only["code"], int(ExitCode.STRICT_BACKGROUND_BLOCKED))
+
+        ren_ok, ren_ok_err = await execute_bridge_request(
+            {
+                "tool": "manage_pool",
+                "arguments": {"action": "rename_slot", "conv_id": cid_p, "name": "[GA] renamed ok"},
+                "caller_id": "claude",
+                "allow_prepare_pool": True,
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(ren_ok_err, ren_ok)
+        self.assertEqual(ren_ok["display_name"], "[GA] renamed ok")
+
+        with self.assertRaises(ValueError):
+            await execute_bridge_request(
+                {"tool": "manage_pool", "arguments": {"action": "list", "dir": 123}, "caller_id": "claude"},
+                config=self.cfg,
+                daemon_client=self.client,
+            )
+
+        # evaluate_slot_preflight: UNKNOWN 追问返回 busy；全未到期 RESERVED 返回 all_busy
+        res_proj = self.mount / "reserved_only_proj"
+        res_proj.mkdir()
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id="sidebar.conversation.c_resonly11111111",
+            canonical_mount=str(self.mount),
+            canonical_project=str(res_proj),
+            state=SlotState.RESERVED,
+        )
+        with self.scheduler.store._write_tx() as conn:
+            conn.execute(
+                "UPDATE slots SET reserved_until = ? WHERE account_alias = ? AND conv_id = ?",
+                (_time.time() + 300.0, "user1", "sidebar.conversation.c_resonly11111111"),
+            )
+        pf_busy = evaluate_slot_preflight(
+            self.scheduler.store,
+            account_alias="user1",
+            canonical_project=str(res_proj),
+            max_turns=25,
+        )
+        self.assertIsNotNone(pf_busy)
+        self.assertEqual(pf_busy["slot_status"], "all_busy")  # type: ignore[index]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -232,6 +232,10 @@ def build_capabilities_checklist(
     if not swiftc_ok:
         next_steps.append("Install Xcode Command Line Tools: run `xcode-select --install`.")
 
+    if ax_info.get("ok") is False and trusted is None:
+        ax_err_msg = str(ax_info.get("error") or "Native AX helper check failed.")
+        next_steps.append(f"Resolve AX helper error: {ax_err_msg}")
+
     if trusted is False:
         target_host = host_app or "Magpie.app"
         next_steps.append(
@@ -262,8 +266,13 @@ def build_capabilities_checklist(
     else:
         sidebar_status = "unknown"
 
-    if not acct_ok and trusted is not False:
+    if not acct_ok and trusted is True:
         next_steps.append("Sign in to a single active account in Gemini.app (or set GEMINI_AGENT_USER_ALIAS if multiple accounts exist).")
+
+    connected_folders = ax_info.get("connected_folders")
+    connected_count: Optional[int] = len(connected_folders) if isinstance(connected_folders, list) else None
+    if trusted is True and acct_ok and connected_count == 0:
+        next_steps.append("Connect at least one workspace parent folder (e.g. ~/Projects) in Gemini.app before calling submit.")
 
     if circuit_open:
         next_steps.append("Safety circuit breaker is open. Inspect recent errors and call manage_pool(action='reset_circuit') to reset it.")
@@ -271,6 +280,12 @@ def build_capabilities_checklist(
     slots_total = int(doc.get("slots_count") or 0)
     slots_by_state = doc.get("slots_by_state") if isinstance(doc.get("slots_by_state"), dict) else {}
     avail_count = int(slots_by_state.get("available") or 0)
+    usable_slots = (
+        avail_count
+        + int(slots_by_state.get("leased") or 0)
+        + int(slots_by_state.get("reserved") or 0)
+        + int(slots_by_state.get("initializing") or 0)
+    )
     quarantined_count = int(slots_by_state.get("quarantined") or 0)
 
     if quarantined_count > 0:
@@ -288,7 +303,7 @@ def build_capabilities_checklist(
         and not circuit_open
     )
 
-    if ready and avail_count == 0 and slots_total == 0:
+    if ready and slots_total == 0:
         if auto_prepare_slot:
             next_steps.append(
                 "Environment is ready (autoPrepareSlot=true). Authorize your project folder in Gemini.app, then call submit(dir, brief_text, wait_seconds=25)."
@@ -301,10 +316,14 @@ def build_capabilities_checklist(
             next_steps.append(
                 "Environment is ready, but no slots exist yet. Authorize your project folder in Gemini.app, enable allowPreparePool=true (or autoPrepareSlot=true) in Magpie plugin options, or run prepare-pool via CLI."
             )
+    elif ready and slots_total > 0 and usable_slots == 0 and quarantined_count == 0:
+        next_steps.append(
+            "All existing slots have reached their turn limit and retired. Enable allowPreparePool=true (or autoPrepareSlot=true) and call prepare_pool(dir) to initialize a fresh slot."
+        )
     elif ready and not next_steps:
         next_steps.append("Environment is ready. Call submit(dir, brief_text, wait_seconds=25) to run a background task in Gemini.app.")
 
-    checks = {
+    checks: dict[str, Any] = {
         "sqlite": "ok" if sql_info.get("ok", True) else "error",
         "swiftc": "ok" if swiftc_ok else "missing",
         "accessibility": "ok" if trusted is True else ("missing" if trusted is False else "unknown"),
@@ -314,6 +333,8 @@ def build_capabilities_checklist(
         "guardrails": "circuit_open" if circuit_open else "ok",
         "slots": {"total": slots_total, "by_state": slots_by_state},
     }
+    if connected_count is not None:
+        checks["connected_folders_count"] = connected_count
     out: dict[str, Any] = {
         "ready": ready,
         "host_app": host_app or None,
@@ -601,13 +622,18 @@ class AsyncMcpServer:
             return out, False
 
         # 任务已在等待窗口内进入终态：尝试顺带读取首屏结果快照
-        out["exit_code"] = task.get("exit_code")
+        raw_ec = task.get("exit_code")
+        out["exit_code"] = raw_ec
         out["protocol_delivered"] = task.get("protocol_delivered")
         if task.get("worktree_path"):
             out["worktree_path"] = task.get("worktree_path")
             out["worktree_preserved"] = task.get("worktree_preserved")
 
-        if state_val == TaskState.COMPLETED.value:
+        if state_val in (TaskState.COMPLETED.value, TaskState.PARTIAL.value):
+            if out["exit_code"] is None:
+                out["exit_code"] = 0
+            if state_val == TaskState.PARTIAL.value and task.get("error"):
+                out["warning"] = str(task.get("error"))
             res_page = await self.client.call(
                 "get_result",
                 {
@@ -630,7 +656,7 @@ class AsyncMcpServer:
 
         # 终态失败 / 超时 / 取消：保留 task_id 与原因，标记 isError=True 便于代理立即感知
         out["ok"] = False
-        out["code"] = int(task.get("exit_code") or ExitCode.INTERNAL_ERROR)
+        out["code"] = int(raw_ec) if raw_ec not in (None, 0) else int(ExitCode.INTERNAL_ERROR)
         out["error"] = str(task.get("error") or f"Task ended in state: {state_val}")
         return out, True
 

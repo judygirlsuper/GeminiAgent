@@ -25,7 +25,7 @@ Turn the native macOS `/Applications/Gemini.app` (Task Mode) into a **strict zer
    - Task handoff files live under `<mount>/.gemini-agent-ipc/<task_id>/<attempt_id>/`, verified end-to-end via `dirfd + O_NOFOLLOW + dev:ino`. Completed outputs are frozen into SHA-256-verified immutable snapshots for paginated reading.
    - `--isolation worktree` captures modifications, deletions, untracked files, binaries, and detached-HEAD commits into a verified apply-checkable patch; on any export or verification uncertainty, the worktree is preserved untouched.
 5. **Built-In Anti-Abuse Guardrails**
-   - Defaults: global concurrency limit `2`, minimum dispatch cooldown `8s`, soft cap `20/hour` and `80/day`, automatic circuit breaker after `3` consecutive failures of the same kind, and `10` max turns per slot before retirement.
+   - Defaults: global concurrency limit `2`, minimum dispatch cooldown `8s`, soft cap `20/hour` and `80/day`, automatic circuit breaker after `3` consecutive failures of the same kind, and `25` max turns per slot before retirement.
 
 ---
 
@@ -88,7 +88,9 @@ magpie plugin add github:judygirlsuper/GeminiAgent
 claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
 
 # Recommended: allow slot initialization (`allowPreparePool`) or auto-create the first slot (`autoPrepareSlot`)
-magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
+# (Use `gemini-app-subagent` when installed via `github:...`, or `@magpie-community/tools-gemini-agent` from Discover)
+magpie plugin options gemini-app-subagent '{"allowPreparePool": true, "autoPrepareSlot": true}'
+# magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
 
 # Option B: Import into Magpie Library (distributes stdio MCP + Skill + gemini-worker Subagent together)
 magpie library plugin import judygirlsuper/GeminiAgent
@@ -99,6 +101,7 @@ magpie library project plugin on . gemini-agent
 
 > **Option A vs Option B (important for Claude Code users)**:
 > - **Option A (`tools` plugin)** exposes 9 55s-safe tools (`submit`, `submit_followup`, `get_task`, `get_result`, `cancel`, `capabilities`, `status`, `manage_pool`, and opt-in `prepare_pool`) to any HTTP MCP client. Pass `wait_seconds=25` on `submit` / `submit_followup` / `get_task` for single-call quick results with seamless async fallback, and use `manage_pool` for zero-CLI pool inspection, unquarantine, and circuit-breaker resets. It **does not** install the `gemini-app-subagent` skill or `gemini-worker` subagent, and requires granting macOS Accessibility permission to **`Magpie.app`** (`System Settings -> Privacy & Security -> Accessibility`).
+> - **30-Second First-Run Checklist (Option A)**: ① Run `capabilities` and follow `next_steps` to grant Accessibility to `Magpie.app` and keep `Gemini.app`'s sidebar expanded; ② Connect a parent workspace folder (e.g. `~/Projects`) in `Gemini.app`; ③ Ask your agent to call `submit(..., wait_seconds=25)` for a read-only check.
 > - **Option B (`Library` plugin)** gives Claude Code the full stdio MCP + `gemini-app-subagent` skill + `gemini-worker` subagent (including synchronous `dispatch` / `followup`).
 
 In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygirlsuper/GeminiAgent` (or `https://github.com/judygirlsuper/GeminiAgent`) to install and check updates with one click.
@@ -161,7 +164,8 @@ python3 -m gemini_agent.cli daemon stop --json
 | `get_result` | Paginate over the frozen immutable `result.md` snapshot and optional `worktree` patch | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
 | `cancel` | Cancel a background task and attempt an orderly stop in `Gemini.app` | `task_id` |
 | `capabilities` | Read-only environment checklist (`ready`, `checks`, `next_steps`), guardrails, slots summary, and observer health | *(none)* |
-| `manage_pool` | *(Magpie `tools` plugin)* Zero-CLI slot listing, unquarantine, circuit-breaker reset, and opt-in slot renaming | `action` (`list`/`unquarantine`/`reset_circuit`/`rename_slot`), `dir`, `conv_id`, `name` |
+| `prepare_pool` | *(Magpie `tools` plugin, opt-in via `allowPreparePool: true`)* Initialize 1 background slot (`[GA] <project>`) for an authorized folder within 55s | `dir`, `count` (`1`), `name` |
+| `manage_pool` | *(Magpie `tools` plugin)* Zero-CLI slot listing, unquarantine, circuit-breaker reset, and opt-in slot renaming (`allowPreparePool: true`) | `action` (`list`/`unquarantine`/`reset_circuit`/`rename_slot`), `dir`, `conv_id`, `name` |
 | `dispatch` | Synchronous task dispatch with `progressToken` heartbeat *(standalone stdio MCP only; omitted in Magpie `tools` due to 55s `ToolTimeout`)* | `dir`, `brief_text`, `timeout`, `isolation` |
 | `followup` | Synchronous follow-up in an existing conversation *(standalone stdio MCP only)* | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | List active and optional historical tasks for the current caller | `all` |
@@ -197,7 +201,7 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
 | `GEMINI_AGENT_MIN_DISPATCH_INTERVAL_SEC` | `8.0` | Minimum cooldown between dispatches (seconds) |
 | `GEMINI_AGENT_MAX_PER_HOUR` | `20` | Hourly soft task cap |
 | `GEMINI_AGENT_MAX_PER_DAY` | `80` | Daily soft task cap |
-| `GEMINI_AGENT_SLOT_MAX_TURNS` | `10` | Max turns per conversation slot before retirement |
+| `GEMINI_AGENT_SLOT_MAX_TURNS` | `25` | Max turns per conversation slot before retirement |
 | `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `60.0` | Grace period after `DONE` for `Gemini.app` to finish streaming its final message |
 
 ---

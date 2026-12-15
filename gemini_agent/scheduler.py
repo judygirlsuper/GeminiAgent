@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from gemini_agent.ax_client import AXClient
+from gemini_agent.ax_client import AXClient, resolve_working_swiftc
 from gemini_agent.config import AgentConfig, PolicyStore, canonical_path, format_cli_command
 from gemini_agent.models import (
     ConversationBadge,
@@ -211,7 +211,7 @@ def evaluate_slot_preflight(
                 "slot_status": "caller_forbidden",
                 "error": f"Follow-up conversation {conv_id} is currently reserved by another caller.",
             }
-        if slot.state in {SlotState.LEASED, SlotState.INITIALIZING}:
+        if slot.state in {SlotState.LEASED, SlotState.INITIALIZING, SlotState.UNKNOWN}:
             return {
                 "ok": False,
                 "code": int(ExitCode.RATE_LIMITED),
@@ -223,14 +223,33 @@ def evaluate_slot_preflight(
     existing = store.list_slots(account_alias=account_alias, canonical_project=cproj) if store is not None else []
     if not existing:
         return build_no_slots_error(cproj)
-    has_usable = any(
-        s.state in {SlotState.AVAILABLE, SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING}
-        and (s.state != SlotState.AVAILABLE or s.turns < max_turns)
+    now_ts = time.time()
+    has_immediate = any(
+        (s.state == SlotState.AVAILABLE and s.turns < max_turns)
+        or (s.state == SlotState.RESERVED and s.reserved_until <= now_ts and s.turns < max_turns)
         for s in existing
     )
-    if not has_usable:
-        return build_all_retired_or_quarantined_error(cproj)
-    return None
+    if has_immediate:
+        return None
+    # 若存在残留 LEASED/INITIALIZING/UNKNOWN，允许拉起 Daemon 触发 startup() 孤儿恢复对账
+    has_orphan_lease = any(
+        s.state in {SlotState.LEASED, SlotState.INITIALIZING, SlotState.UNKNOWN}
+        for s in existing
+    )
+    if has_orphan_lease:
+        return None
+    has_active_reservation = any(
+        s.state == SlotState.RESERVED and s.reserved_until > now_ts and s.turns < max_turns
+        for s in existing
+    )
+    if has_active_reservation:
+        return {
+            "ok": False,
+            "code": int(ExitCode.RATE_LIMITED),
+            "slot_status": "all_busy",
+            "error": f"All background slots for project {cproj} are currently reserved for follow-ups; retry shortly.",
+        }
+    return build_all_retired_or_quarantined_error(cproj)
 
 
 def _parse_dev_ino_chain(raw: Any) -> Optional[tuple[tuple[int, int], ...]]:
@@ -2198,7 +2217,7 @@ class TaskScheduler:
                 entry["quarantine_reason"] = s.quarantine_reason
             slots_summary.append(entry)
         guardrail_snap = self.store.check_guardrails(self.config.guardrails).snapshot
-        swiftc_path = shutil.which("swiftc") or ""
+        swiftc_path = resolve_working_swiftc() or ""
         return {
             "ok": bool(sql_ok and rc_chk == 0 and data_chk.get("ok")),
             "sqlite": {"ok": sql_ok, "version": sql_ver},

@@ -25,7 +25,7 @@
    - 交付文件通过 `<mount>/.gemini-agent-ipc/<task_id>/<attempt_id>/` 交换，全链路采用 `dirfd + O_NOFOLLOW + dev:ino` 校验，结果完成后冻结为 SHA-256 校验的不可变快照支持分页读取。
    - `--isolation worktree` 完整捕获修改、删除、未跟踪文件、二进制与 detached HEAD 新提交，导出可应用补丁并做完整性校验；任何异常优先保留工作树不删。
 5. **内置反刷量安全护栏**
-   - 默认参数：全局最大并发 `2`、最小派发间隔 `8s`、每小时软上限 `20` 次、每日软上限 `80` 次、连续同类失败 `3` 次自动熔断、单槽位最多复用 `10` 轮。
+   - 默认参数：全局最大并发 `2`、最小派发间隔 `8s`、每小时软上限 `20` 次、每日软上限 `80` 次、连续同类失败 `3` 次自动熔断、单槽位最多复用 `25` 轮。
 
 ---
 
@@ -88,7 +88,9 @@ magpie plugin add github:judygirlsuper/GeminiAgent
 claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
 
 # 推荐开启按需建槽（allowPreparePool）或新项目首单自动建槽（autoPrepareSlot）：
-magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
+# （通过 github:... 安装时插件名为 gemini-app-subagent；从 Discover 市场安装时为 @magpie-community/tools-gemini-agent）
+magpie plugin options gemini-app-subagent '{"allowPreparePool": true, "autoPrepareSlot": true}'
+# magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
 
 # 方式 B：导入到 Magpie Library（完整保留 stdio MCP + 编排 Skill + gemini-worker 子代理）
 magpie library plugin import judygirlsuper/GeminiAgent
@@ -99,6 +101,7 @@ magpie library project plugin on . gemini-agent
 
 > **方式 A 与方式 B 核心区别（Claude Code 用户必看）**：
 > - **方式 A（`tools` 插件）**：精简轻量，暴露 9 个适配 55s 超时的工具（`submit` / `submit_followup` / `get_task` 均支持 `wait_seconds` 0..30s 短等待直返结果与优雅降级异步；`manage_pool` 支持零终端查看槽位、解除隔离与重置熔断器），**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
+> - **30 秒首次验证三步法（方式 A）**：① 调用 `capabilities`，按 `next_steps` 为 `Magpie.app` 开启辅助功能权限并保持 `Gemini.app` 左侧边栏展开；② 在 `Gemini.app` 中关联一次工作区父目录（如 `~/Projects`）；③ 让 AI 调用 `submit(..., wait_seconds=25)` 跑一次只读验证。
 > - **方式 B（Library 插件）**：完整包含 stdio MCP + Skill + `gemini-worker`（含同步 `dispatch` / `followup`），日常生产力最全。
 
 在 Magpie 桌面端界面中，也可以进入 **Library › Claude plugins**，直接粘贴 `judygirlsuper/GeminiAgent`（或完整 GitHub 仓库地址）一键安装并在线拉取更新。
@@ -161,7 +164,8 @@ python3 -m gemini_agent.cli daemon stop --json
 | `get_result` | 分页读取终态不可变快照（可选附带 `worktree` 补丁） | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
 | `cancel` | 取消任务并尝试有序停止对应 `Gemini.app` 会话 | `task_id` |
 | `capabilities` | 纯只读环境体检卡（含 `ready` / `checks` / `next_steps`）、策略状态、槽位概要与护栏配额 | 无 |
-| `manage_pool` | *(Magpie `tools` 插件)* 零终端槽位列表、解除隔离、重置熔断器与可选槽位重命名 | `action` (`list`/`unquarantine`/`reset_circuit`/`rename_slot`), `dir`, `conv_id`, `name` |
+| `prepare_pool` | *(Magpie `tools` 插件，需 `allowPreparePool: true`)* 为已授权目录初始化 1 个后台槽位（默认命名 `[GA] <项目名>`） | `dir`, `count` (`1`), `name` |
+| `manage_pool` | *(Magpie `tools` 插件)* 零终端槽位列表、解除隔离、重置熔断器与可选槽位重命名（重命名需 `allowPreparePool: true`） | `action` (`list`/`unquarantine`/`reset_circuit`/`rename_slot`), `dir`, `conv_id`, `name` |
 | `dispatch` | 同步派发并等待终态返回结果（仅独立 stdio MCP 提供；Magpie `tools` 因 55s 超时限制仅暴露异步契约） | `dir`, `brief_text`, `timeout`, `isolation` |
 | `followup` | 同步在已有会话追问并等待终态返回（仅独立 stdio MCP 提供） | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | 查看当前调用者的在跑或历史任务列表 | `all` |
@@ -197,7 +201,7 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
 | `GEMINI_AGENT_MIN_DISPATCH_INTERVAL_SEC` | `8.0` | 两次派发的最小冷却间隔（秒） |
 | `GEMINI_AGENT_MAX_PER_HOUR` | `20` | 每小时任务软上限 |
 | `GEMINI_AGENT_MAX_PER_DAY` | `80` | 每日任务软上限 |
-| `GEMINI_AGENT_SLOT_MAX_TURNS` | `10` | 单槽位最大复用轮次（满后退役） |
+| `GEMINI_AGENT_SLOT_MAX_TURNS` | `25` | 单槽位最大复用轮次（满后退役） |
 | `GEMINI_AGENT_POST_DELIVERY_IDLE_WAIT_SEC` | `60.0` | 收到 `DONE` 后等待客户端自然结束收尾输出的宽限期（秒） |
 
 ---

@@ -107,6 +107,24 @@ test("prepare_pool and manage_pool(rename_slot) disabled throw GeminiAgentToolEr
         return true
       },
     )
+    // Even when autoPrepareSlot=true, rename_slot remains strictly gated on allowPreparePool=true.
+    const hooksAutoOnly = await mod.GeminiAgentTools(
+      { agent: "codex" },
+      { allowPreparePool: false, autoPrepareSlot: true },
+    )
+    await assert.rejects(
+      async () => {
+        await hooksAutoOnly.tool.manage_pool.execute(
+          { action: "rename_slot", conv_id: "sidebar.conversation.c_demo", name: "New" },
+          { agent: "codex" },
+        )
+      },
+      (err) => {
+        assert.ok(err instanceof GeminiAgentToolError)
+        assert.equal(err.code, 12)
+        return true
+      },
+    )
   } finally {
     if (prev !== undefined) process.env.GEMINI_AGENT_ALLOW_PREPARE_POOL = prev
     if (prevAuto !== undefined) process.env.GEMINI_AGENT_AUTO_PREPARE_SLOT = prevAuto
