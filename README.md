@@ -87,8 +87,8 @@ magpie plugin add github:judygirlsuper/GeminiAgent
 # Wire Magpie's /mcp/magpie/tools endpoint into Claude Code (one-time)
 claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
 
-# Recommended: allow one-click slot initialization (`allowPreparePool: true`)
-magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true}'
+# Recommended: allow slot initialization (`allowPreparePool`) or auto-create the first slot (`autoPrepareSlot`)
+magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
 
 # Option B: Import into Magpie Library (distributes stdio MCP + Skill + gemini-worker Subagent together)
 magpie library plugin import judygirlsuper/GeminiAgent
@@ -98,7 +98,7 @@ magpie library project plugin on . gemini-agent
 ```
 
 > **Option A vs Option B (important for Claude Code users)**:
-> - **Option A (`tools` plugin)** exposes the 8 async tools (`submit`, `submit_followup`, `get_task`, `get_result`, `cancel`, `capabilities`, `status`, and opt-in `prepare_pool`) to any HTTP MCP client; it **does not** install the `gemini-app-subagent` skill or `gemini-worker` subagent, and requires granting macOS Accessibility permission to **`Magpie.app`** (`System Settings -> Privacy & Security -> Accessibility`).
+> - **Option A (`tools` plugin)** exposes 9 55s-safe tools (`submit`, `submit_followup`, `get_task`, `get_result`, `cancel`, `capabilities`, `status`, `manage_pool`, and opt-in `prepare_pool`) to any HTTP MCP client. Pass `wait_seconds=25` on `submit` / `submit_followup` / `get_task` for single-call quick results with seamless async fallback, and use `manage_pool` for zero-CLI pool inspection, unquarantine, and circuit-breaker resets. It **does not** install the `gemini-app-subagent` skill or `gemini-worker` subagent, and requires granting macOS Accessibility permission to **`Magpie.app`** (`System Settings -> Privacy & Security -> Accessibility`).
 > - **Option B (`Library` plugin)** gives Claude Code the full stdio MCP + `gemini-app-subagent` skill + `gemini-worker` subagent (including synchronous `dispatch` / `followup`).
 
 In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygirlsuper/GeminiAgent` (or `https://github.com/judygirlsuper/GeminiAgent`) to install and check updates with one click.
@@ -155,12 +155,13 @@ python3 -m gemini_agent.cli daemon stop --json
 
 | MCP Tool | Purpose | Key Arguments |
 |---|---|---|
-| `submit` | **Recommended** async submission; returns `task_id` immediately | `dir`, `brief_text`, `isolation` (`none`/`worktree`), `timeout_minutes`, `reserve_minutes`, `allow_dirty_base`, `quality_gate` |
-| `submit_followup` | Async follow-up in an existing per-project conversation (`conv_id`) | `conv_id`, `dir`, `text`, `timeout_minutes`, `reserve_minutes` |
-| `get_task` | Inspect live task state, pending approval tool name, and audit events | `task_id` |
+| `submit` | **Recommended** async submission; optional `wait_seconds` (0..30s) returns quick results inline and falls back cleanly to `task_id` | `dir`, `brief_text`, `wait_seconds`, `isolation` (`none`/`worktree`), `timeout_minutes`, `reserve_minutes`, `allow_dirty_base`, `quality_gate` |
+| `submit_followup` | Async follow-up in an existing per-project conversation (`conv_id`) with optional `wait_seconds` (0..30s) | `conv_id`, `dir`, `text`, `wait_seconds`, `timeout_minutes`, `reserve_minutes` |
+| `get_task` | Inspect live task state, pending approval tool name, and audit events (supports `wait_seconds` 0..30s long-poll) | `task_id`, `wait_seconds` |
 | `get_result` | Paginate over the frozen immutable `result.md` snapshot and optional `worktree` patch | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
 | `cancel` | Cancel a background task and attempt an orderly stop in `Gemini.app` | `task_id` |
-| `capabilities` | Read-only environment check, approval mode, guardrail quotas, and observer health | *(none)* |
+| `capabilities` | Read-only environment checklist (`ready`, `checks`, `next_steps`), guardrails, slots summary, and observer health | *(none)* |
+| `manage_pool` | *(Magpie `tools` plugin)* Zero-CLI slot listing, unquarantine, circuit-breaker reset, and opt-in slot renaming | `action` (`list`/`unquarantine`/`reset_circuit`/`rename_slot`), `dir`, `conv_id`, `name` |
 | `dispatch` | Synchronous task dispatch with `progressToken` heartbeat *(standalone stdio MCP only; omitted in Magpie `tools` due to 55s `ToolTimeout`)* | `dir`, `brief_text`, `timeout`, `isolation` |
 | `followup` | Synchronous follow-up in an existing conversation *(standalone stdio MCP only)* | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | List active and optional historical tasks for the current caller | `all` |

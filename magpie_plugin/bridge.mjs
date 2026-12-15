@@ -17,8 +17,18 @@ export const PREPARE_POOL_DISABLED_RESULT = Object.freeze({
   code: STRICT_BACKGROUND_BLOCKED_CODE,
   error:
     "prepare_pool is disabled by default to preserve strict zero-popup mode. " +
-    "Enable plugin option allowPreparePool=true in Magpie, or run " +
+    "Enable plugin option allowPreparePool=true (or autoPrepareSlot=true) in Magpie, or run " +
     `\`PYTHONPATH=${shellQuote(PACKAGE_ROOT)} python3 -m gemini_agent.cli --json prepare-pool --project <dir> --count 1\` manually.`,
+})
+
+export const RENAME_SLOT_DISABLED_RESULT = Object.freeze({
+  ok: false,
+  code: STRICT_BACKGROUND_BLOCKED_CODE,
+  action: "rename_slot",
+  error:
+    "manage_pool(action='rename_slot') opens the Gemini.app sidebar menu and is disabled by default " +
+    "to preserve strict zero-popup mode. Enable plugin option allowPreparePool=true in Magpie, or run " +
+    `\`PYTHONPATH=${shellQuote(PACKAGE_ROOT)} python3 -m gemini_agent.cli --json rename-slot --conv-id <conv_id> --name <new_name>\` manually.`,
 })
 
 export class GeminiAgentToolError extends Error {
@@ -75,6 +85,9 @@ export async function invokeBridge(tool, args, execCtx, pluginCtx, extra = {}) {
   }
   if (extra.allowPreparePool === true) {
     payloadObj.allow_prepare_pool = true
+  }
+  if (extra.autoPrepareSlot === true) {
+    payloadObj.auto_prepare_slot = true
   }
   const payload = JSON.stringify(payloadObj)
 

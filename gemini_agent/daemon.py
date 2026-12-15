@@ -347,10 +347,18 @@ class SupervisorDaemon:
 
             if method == "wait_task":
                 tid = str(params.get("task_id") or "")
-                rec = await self.scheduler.wait_task(tid, caller_id=caller_id)
+                raw_to = params.get("timeout_sec")
+                wait_to = float(raw_to) if raw_to is not None else None
+                stop_on_wait = bool(params.get("stop_on_waiting_approval", False))
+                rec = await self.scheduler.wait_task(
+                    tid,
+                    caller_id=caller_id,
+                    timeout_sec=wait_to,
+                    stop_on_waiting_approval=stop_on_wait,
+                )
                 if rec is None:
-                    return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"任务不存在或无权限：{tid}"}
-                return {"ok": True, "code": 0, "task": rec.to_dict()}
+                    return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Task not found or permission denied: {tid}"}
+                return {"ok": True, "code": 0, "completed": rec.state.is_terminal, "task": rec.to_dict()}
 
             if method == "get_task":
                 return self.scheduler.get_task_view(str(params.get("task_id") or ""), caller_id=caller_id)
@@ -417,7 +425,12 @@ class SupervisorDaemon:
                     str(params.get("account_alias") or ""),
                     str(params.get("conv_id") or ""),
                 )
-                return {"ok": ok, "code": 0 if ok else int(ExitCode.INVALID_ARGS), "message": "已解除隔离" if ok else "未找到可解除隔离的槽位"}
+                return {
+                    "ok": ok,
+                    "code": 0 if ok else int(ExitCode.INVALID_ARGS),
+                    "message": "Slot unquarantined and marked available." if ok else "No matching quarantined slot found.",
+                    **({} if ok else {"error": "No matching quarantined slot found."}),
+                }
 
             if method == "policy_get":
                 pol = self.scheduler.policy_store.get_policy(str(params.get("project_dir") or ""))
@@ -439,7 +452,7 @@ class SupervisorDaemon:
 
             if method == "guardrails_reset":
                 self.scheduler.store.reset_circuit_breaker()
-                return {"ok": True, "code": 0, "message": "安全熔断器已重置"}
+                return {"ok": True, "code": 0, "message": "Safety circuit breaker reset."}
 
             if method == "doctor":
                 res = await self.scheduler.doctor()

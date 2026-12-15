@@ -53,7 +53,7 @@ func detectResponsibleHostApp() -> String {
 
 func missingAccessibilityMessage(hostApp: String) -> String {
     let helperPath = CommandLine.arguments.first ?? "gemini-agent-ax"
-    return "缺少 macOS 辅助功能权限：请在「系统设置 -> 隐私与安全性 -> 辅助功能」中授权 \(hostApp)（若已授权仍失败请同时勾选 \(helperPath) 或切换后重启应用）。快速打开设置：open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
+    return "macOS Accessibility permission is required: enable \(hostApp) in System Settings -> Privacy & Security -> Accessibility (if it still fails after enabling, restart \(hostApp) or also allow \(helperPath)). Quick command: open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
 }
 
 func elapsedMs() -> Double {
@@ -317,7 +317,7 @@ func dispatchCommand() -> JSONResult {
             ok: false,
             code: HelperExitCode.strictBackgroundBlocked.rawValue,
             policy: policy.rawValue,
-            error: "子命令 \(cmd) 禁止使用 explicit-setup 策略（仅 prepare-slot 与 rename-slot 允许）",
+            error: "Subcommand \(cmd) does not allow explicit-setup policy (only prepare-slot and rename-slot are permitted)",
             submission_state: cmd == "send" ? SubmissionOutcomeState.preSendFailed.rawValue : nil,
             elapsed_ms: elapsedMs()
         )
@@ -327,7 +327,7 @@ func dispatchCommand() -> JSONResult {
             ok: false,
             code: HelperExitCode.strictBackgroundBlocked.rawValue,
             policy: policy.rawValue,
-            error: "\(cmd) 会操作侧边栏/菜单或重命名弹窗，strict-background 策略下禁止执行；必须显式传 --policy explicit-setup",
+            error: "\(cmd) opens sidebar/folder menus and is blocked under strict-background policy; pass --policy explicit-setup explicitly",
             elapsed_ms: elapsedMs()
         )
     }
@@ -336,7 +336,7 @@ func dispatchCommand() -> JSONResult {
 
     if cmd == "resolve-mount" {
         guard let targetDir = parseFlagValue("--dir"), !targetDir.isEmpty else {
-            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "resolve-mount 需要 --dir")
+            return JSONResult(ok: false, code: HelperExitCode.invalidArgs.rawValue, error: "resolve-mount requires --dir")
         }
         let absDir = canonicalPath(targetDir)
         let acct = resolveAccountAndConnectedFolders()
@@ -344,7 +344,7 @@ func dispatchCommand() -> JSONResult {
             return JSONResult(
                 ok: false,
                 code: HelperExitCode.accountAmbiguous.rawValue,
-                error: acct.error ?? "无法唯一确定当前账号",
+                error: acct.error ?? "Unable to uniquely identify active Gemini.app account",
                 account_state: acct.state.rawValue,
                 active_user_alias: acct.alias,
                 connected_folders: [],
@@ -357,7 +357,7 @@ func dispatchCommand() -> JSONResult {
             return JSONResult(
                 ok: true,
                 code: 0,
-                message: mode == "exact" ? "目标目录已直接连接" : "命中已授权父目录：\(best)",
+                message: mode == "exact" ? "Target directory is directly authorized" : "Matched authorized parent folder: \(best)",
                 account_state: acct.state.rawValue,
                 active_user_alias: acct.alias,
                 connected_folders: acct.connectedFolders,
@@ -370,7 +370,7 @@ func dispatchCommand() -> JSONResult {
         return JSONResult(
             ok: false,
             code: HelperExitCode.unmountedOrNoSlot.rawValue,
-            error: "目标目录 \(absDir) 不在当前账号（\(acct.alias ?? "unknown")）的已连接文件夹内",
+            error: "Target directory \(absDir) is not authorized in Gemini.app for active account (\(acct.alias ?? "unknown")). Please connect this folder (or a parent folder) in Gemini.app first.",
             account_state: acct.state.rawValue,
             active_user_alias: acct.alias,
             connected_folders: acct.connectedFolders,
@@ -423,8 +423,8 @@ func dispatchCommand() -> JSONResult {
         return JSONResult(
             ok: ok,
             code: ok ? 0 : (installed ? HelperExitCode.accountAmbiguous.rawValue : HelperExitCode.appUnavailable.rawValue),
-            message: ok ? "环境与辅助功能权限就绪" : (acct.error ?? "未安装 Gemini.app"),
-            error: ok ? nil : (acct.error ?? "未安装 Gemini.app"),
+            message: ok ? "Environment and Accessibility permission ready" : (acct.error ?? "Gemini.app is not installed at /Applications/Gemini.app"),
+            error: ok ? nil : (acct.error ?? "Gemini.app is not installed at /Applications/Gemini.app"),
             trusted: true,
             host_app: hostApp,
             gemini_installed: installed,

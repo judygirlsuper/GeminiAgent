@@ -11,22 +11,30 @@ import time
 from typing import Any
 
 from gemini_agent.ax_client import AXClient
-from gemini_agent.config import AgentConfig, format_cli_command
+from gemini_agent.config import AgentConfig, canonical_path, format_cli_command
 from gemini_agent.daemon import DaemonClient, _strict_json_loads
-from gemini_agent.mcp_server import AsyncMcpServer, TOOLS, _optional_int, _require_str
+from gemini_agent.mcp_server import AsyncMcpServer, TOOLS, _optional_int, _optional_number, _require_str
 from gemini_agent.models import ExitCode
 
-# Magpie 宿主对 tools 插件强制实施 55s ToolTimeout，因此桥接层仅暴露立即返回的异步契约工具，
+# Magpie 宿主对 tools 插件强制实施 55s ToolTimeout，因此桥接层仅暴露立即/有界返回的异步契约工具，
 # 明确排除同步长阻塞的 dispatch / followup，彻底避免 55s 超时中断产生无 task_id 的孤儿任务。
 ASYNC_BRIDGE_MCP_TOOLS = frozenset(
     t["name"] for t in TOOLS if t["name"] not in {"dispatch", "followup"}
 )
-SUPPORTED_BRIDGE_TOOLS = frozenset(ASYNC_BRIDGE_MCP_TOOLS | {"prepare_pool"})
+SUPPORTED_BRIDGE_TOOLS = frozenset(ASYNC_BRIDGE_MCP_TOOLS | {"prepare_pool", "manage_pool"})
+MANAGE_POOL_ACTIONS = frozenset({"list", "unquarantine", "reset_circuit", "rename_slot"})
 
 PREPARE_POOL_DISABLED_MSG = (
     "prepare_pool is disabled by default to preserve strict zero-popup mode. "
-    "Enable plugin option allowPreparePool=true in Magpie, or run `"
+    "Enable plugin option allowPreparePool=true (or autoPrepareSlot=true) in Magpie, or run `"
     + format_cli_command("--json", "prepare-pool", "--project", "<dir>", "--count", "1")
+    + "` manually."
+)
+
+RENAME_SLOT_DISABLED_MSG = (
+    "manage_pool(action='rename_slot') opens the Gemini.app sidebar menu and is disabled by default "
+    "to preserve strict zero-popup mode. Enable plugin option allowPreparePool=true in Magpie, or run `"
+    + format_cli_command("--json", "rename-slot", "--conv-id", "<conv_id>", "--name", "<new_name>")
     + "` manually."
 )
 
@@ -53,6 +61,181 @@ def _extract_payload(res: dict[str, Any], is_error: bool) -> dict[str, Any]:
     return {"ok": not is_error, "raw": res}
 
 
+async def _handle_manage_pool(
+    args: dict[str, Any],
+    *,
+    cfg: AgentConfig,
+    client: DaemonClient,
+    allow_ui_setup: bool,
+) -> tuple[dict[str, Any], bool]:
+    action = _require_str(args, "action").strip()
+    if action not in MANAGE_POOL_ACTIONS:
+        raise ValueError(f"Parameter `action` must be one of {sorted(MANAGE_POOL_ACTIONS)}.")
+
+    raw_dir = args.get("dir")
+    cproj = canonical_path(raw_dir) if isinstance(raw_dir, str) and raw_dir.strip() else None
+    raw_acct = args.get("account_alias")
+    acct = raw_acct.strip() if isinstance(raw_acct, str) and raw_acct.strip() else None
+
+    if action == "list":
+        slots_data: list[dict[str, Any]]
+        if await client.ping(timeout_sec=1.0) is not None:
+            resp = await client.call(
+                "pool_status",
+                {"account_alias": acct, "project_dir": cproj},
+                auto_start=False,
+            )
+            if not resp.get("ok"):
+                return resp, True
+            slots_data = list(resp.get("slots") or [])
+        elif cfg.db_path.is_file():
+            from gemini_agent.store import StateStore
+
+            st = StateStore(cfg.db_path)
+            st.release_expired_reservations()
+            slots_data = [s.to_dict() for s in st.list_slots(account_alias=acct, canonical_project=cproj)]
+        else:
+            slots_data = []
+
+        by_state: dict[str, int] = {}
+        for s in slots_data:
+            sv = str(s.get("state") or "unknown")
+            by_state[sv] = by_state.get(sv, 0) + 1
+        return {
+            "ok": True,
+            "code": 0,
+            "action": "list",
+            "slots_count": len(slots_data),
+            "slots_by_state": by_state,
+            "slots": slots_data,
+        }, False
+
+    if action == "reset_circuit":
+        if await client.ping(timeout_sec=1.0) is not None:
+            resp = await client.call("guardrails_reset", {}, auto_start=False)
+            gs = await client.call("guardrails_status", {}, auto_start=False)
+            out = dict(resp)
+            out["action"] = "reset_circuit"
+            if gs.get("ok"):
+                out["guardrails"] = gs.get("guardrails")
+            return out, not bool(out.get("ok"))
+        if cfg.db_path.is_file():
+            from gemini_agent.store import StateStore
+
+            st = StateStore(cfg.db_path)
+            st.reset_circuit_breaker()
+            snap = st.check_guardrails(cfg.guardrails).snapshot
+        else:
+            snap = {"circuit_open": False, "failure_streak": 0}
+        return {
+            "ok": True,
+            "code": 0,
+            "action": "reset_circuit",
+            "message": "Safety circuit breaker reset.",
+            "guardrails": snap,
+        }, False
+
+    if action == "unquarantine":
+        conv_id = _require_str(args, "conv_id").strip()
+        target_acct = acct
+        if not target_acct:
+            if not cfg.db_path.is_file():
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.INVALID_ARGS),
+                    "action": "unquarantine",
+                    "error": f"Slot not found: {conv_id}",
+                }, True
+            from gemini_agent.store import StateStore
+
+            st_lookup = StateStore(cfg.db_path)
+            matches = [s for s in st_lookup.list_slots() if s.conv_id == conv_id]
+            if not matches:
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.INVALID_ARGS),
+                    "action": "unquarantine",
+                    "error": f"Slot not found: {conv_id}",
+                }, True
+            if len(matches) > 1:
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.INVALID_ARGS),
+                    "action": "unquarantine",
+                    "error": f"Multiple accounts contain {conv_id}; pass account_alias explicitly.",
+                }, True
+            target_acct = matches[0].account_alias
+
+        if await client.ping(timeout_sec=1.0) is not None:
+            resp = await client.call(
+                "reset_quarantine",
+                {"account_alias": target_acct, "conv_id": conv_id},
+                auto_start=False,
+            )
+            out = dict(resp)
+            out["action"] = "unquarantine"
+            out["account_alias"] = target_acct
+            out["conv_id"] = conv_id
+            return out, not bool(out.get("ok"))
+        if not cfg.db_path.is_file():
+            return {
+                "ok": False,
+                "code": int(ExitCode.INVALID_ARGS),
+                "action": "unquarantine",
+                "error": f"Slot not found: {conv_id}",
+            }, True
+        from gemini_agent.store import StateStore
+
+        st = StateStore(cfg.db_path)
+        ok = st.reset_quarantined_slot(target_acct, conv_id)
+        if not ok:
+            return {
+                "ok": False,
+                "code": int(ExitCode.INVALID_ARGS),
+                "action": "unquarantine",
+                "account_alias": target_acct,
+                "conv_id": conv_id,
+                "error": f"No quarantined slot found for {conv_id} under account {target_acct}.",
+            }, True
+        return {
+            "ok": True,
+            "code": 0,
+            "action": "unquarantine",
+            "account_alias": target_acct,
+            "conv_id": conv_id,
+            "message": "Slot unquarantined and marked available.",
+        }, False
+
+    # action == "rename_slot"
+    if not allow_ui_setup:
+        return {
+            "ok": False,
+            "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
+            "action": "rename_slot",
+            "error": RENAME_SLOT_DISABLED_MSG,
+        }, True
+    conv_id = _require_str(args, "conv_id").strip()
+    new_name = _require_str(args, "name").strip()
+    if await client.ping(timeout_sec=1.0) is not None:
+        resp = await client.call(
+            "rename_slot",
+            {"conv_id": conv_id, "name": new_name, "account_alias": acct or ""},
+            timeout_sec=45.0,
+            auto_start=False,
+        )
+    else:
+        from gemini_agent.scheduler import TaskScheduler
+
+        sched = TaskScheduler(cfg)
+        try:
+            resp = await sched.rename_slot(conv_id=conv_id, name=new_name, account_alias=acct or "")
+        finally:
+            await sched.shutdown()
+    out = dict(resp)
+    out["action"] = "rename_slot"
+    return out, not bool(out.get("ok"))
+
+
 async def execute_bridge_request(
     req: dict[str, Any],
     *,
@@ -62,62 +245,128 @@ async def execute_bridge_request(
     """执行单次桥接工具调用，返回 (结构化载荷, is_error)。
 
     若在 submit / submit_followup 刚向 Daemon 创建任务但桥接进程尚未写回响应时遭遇 SIGTERM/abort，
-    自动向 Daemon 补发 cancel 回收该任务，确保绝不留下无主孤儿任务。
+    自动向 Daemon 补发 cancel 回收该任务；若任务已落库且正处于 wait_seconds 等待窗口，仅结束等待不误杀后台任务。
     """
     if not isinstance(req, dict):
-        raise ValueError("请求体必须为 JSON 对象")
+        raise ValueError("Bridge request must be a JSON object.")
     tool_name = req.get("tool")
     if not isinstance(tool_name, str) or tool_name not in SUPPORTED_BRIDGE_TOOLS:
-        raise ValueError(f"未知或不支持的桥接工具：{tool_name!r}")
+        raise ValueError(f"Unknown or unsupported bridge tool: {tool_name!r}")
     raw_args = req.get("arguments")
     if raw_args is None:
         args: dict[str, Any] = {}
     elif isinstance(raw_args, dict):
         args = raw_args
     else:
-        raise ValueError("arguments 必须为 JSON 对象")
+        raise ValueError("Parameter `arguments` must be a JSON object.")
 
     caller_id = normalize_caller_id(req.get("caller_id"))
     cfg = config or AgentConfig.load()
     client = daemon_client or DaemonClient(cfg)
+    allow_prepare_pool = (
+        bool(req.get("allow_prepare_pool", False))
+        or os.environ.get("GEMINI_AGENT_ALLOW_PREPARE_POOL", "").strip() == "1"
+    )
+    auto_prepare_slot = (
+        bool(req.get("auto_prepare_slot", False))
+        or os.environ.get("GEMINI_AGENT_AUTO_PREPARE_SLOT", "").strip() == "1"
+    )
+    allow_ui_setup = allow_prepare_pool or auto_prepare_slot
 
     # 先执行零副作用参数预检，非法参数立即快速失败（不触发任何后台编译或守护进程拉起）
     if tool_name == "submit":
         _require_str(args, "dir")
         _require_str(args, "brief_text")
+        _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
     elif tool_name == "submit_followup":
         _require_str(args, "conv_id")
         _require_str(args, "dir")
         _require_str(args, "text")
+        _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
     elif tool_name in {"get_task", "get_result", "cancel"}:
         _require_str(args, "task_id")
-
-    if tool_name == "prepare_pool":
-        allowed = (
-            bool(req.get("allow_prepare_pool", False))
-            or os.environ.get("GEMINI_AGENT_ALLOW_PREPARE_POOL", "").strip() == "1"
-        )
-        if not allowed:
+        if tool_name == "get_task":
+            _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
+    elif tool_name == "prepare_pool":
+        if not allow_ui_setup:
             return {
                 "ok": False,
                 "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
                 "error": PREPARE_POOL_DISABLED_MSG,
             }, True
         _require_str(args, "dir")
+    elif tool_name == "manage_pool":
+        mp_action = _require_str(args, "action").strip()
+        if mp_action not in MANAGE_POOL_ACTIONS:
+            raise ValueError(f"Parameter `action` must be one of {sorted(MANAGE_POOL_ACTIONS)}.")
+        if mp_action == "unquarantine":
+            _require_str(args, "conv_id")
+        elif mp_action == "rename_slot":
+            if not allow_ui_setup:
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
+                    "action": "rename_slot",
+                    "error": RENAME_SLOT_DISABLED_MSG,
+                }, True
+            _require_str(args, "conv_id")
+            _require_str(args, "name")
 
     # 针对首次运行冷模块缓存 swiftc 编译可能超过 Magpie 55s ToolTimeout 的保护：
-    # 仅对需要 AX 二进制的工具，在真实运行态启动受 flock 单实例锁保护的后台编译并最多等待 35s。
-    if daemon_client is None and tool_name in {"capabilities", "submit", "submit_followup", "prepare_pool"}:
+    # 仅对需要 AX 二进制的工具启动受 flock 单实例锁保护的后台编译；若缺少 swiftc 或编译报错则立即返回真实错误！
+    needs_native_helper = tool_name in {"capabilities", "submit", "submit_followup", "prepare_pool"} or (
+        tool_name == "manage_pool" and str(args.get("action") or "").strip() == "rename_slot"
+    )
+    if daemon_client is None and needs_native_helper:
         ax = AXClient(cfg)
         if not ax.is_binary_ready():
-            ax.spawn_background_build()
+            spawn_info = ax.spawn_background_build()
+            if spawn_info.get("failed"):
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
+                    "building_native_helper": False,
+                    "reason": spawn_info.get("reason") or "build_failed",
+                    "error": str(spawn_info.get("error") or "Failed to compile native Swift AX helper."),
+                }, True
             warmup_budget = float(os.environ.get("GEMINI_AGENT_BRIDGE_BUILD_WAIT_SEC", "35.0") or "35.0")
             deadline = time.monotonic() + max(0.2, min(45.0, warmup_budget))
             while time.monotonic() < deadline:
                 if ax.is_binary_ready():
                     break
+                st = ax.read_build_status()
+                if st and st.get("state") == "failed":
+                    return {
+                        "ok": False,
+                        "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
+                        "building_native_helper": False,
+                        "reason": st.get("reason") or "compile_failed",
+                        "error": str(st.get("error") or "Failed to compile native Swift AX helper."),
+                    }, True
+                if st and st.get("state") == "building" and st.get("process_alive") is False:
+                    started_at = float(st.get("started_at") or st.get("updated_at") or 0.0)
+                    if (time.time() - started_at) > 2.0 and not ax.is_binary_ready():
+                        return {
+                            "ok": False,
+                            "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
+                            "building_native_helper": False,
+                            "reason": "build_process_exited",
+                            "error": (
+                                "Background Swift AX helper compilation exited unexpectedly without producing a binary. "
+                                "Ensure Xcode Command Line Tools are installed (`xcode-select --install`) and retry."
+                            ),
+                        }, True
                 await asyncio.sleep(0.25)
             if not ax.is_binary_ready():
+                st_end = ax.read_build_status()
+                if st_end and st_end.get("state") == "failed":
+                    return {
+                        "ok": False,
+                        "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
+                        "building_native_helper": False,
+                        "reason": st_end.get("reason") or "compile_failed",
+                        "error": str(st_end.get("error") or "Failed to compile native Swift AX helper."),
+                    }, True
                 return {
                     "ok": False,
                     "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
@@ -135,7 +384,7 @@ async def execute_bridge_request(
         count = _optional_int(args, "count", 1, lo=1, hi=1)
         raw_name = args.get("name")
         if raw_name is not None and not isinstance(raw_name, str):
-            raise ValueError("参数 `name` 必须为字符串")
+            raise ValueError("Parameter `name` must be a string.")
         resp = await client.call(
             "prepare_pool",
             {"project_dir": project_dir, "count": count, "name": (raw_name or "").strip()},
@@ -143,27 +392,78 @@ async def execute_bridge_request(
         )
         return resp, not bool(resp.get("ok"))
 
+    if tool_name == "manage_pool":
+        return await _handle_manage_pool(args, cfg=cfg, client=client, allow_ui_setup=allow_ui_setup)
+
     server = AsyncMcpServer(cfg, daemon_client=client, caller_id=caller_id)
-    if tool_name in {"submit", "submit_followup"}:
+    plugin_opts = {
+        "allow_prepare_pool": allow_prepare_pool,
+        "auto_prepare_slot": auto_prepare_slot,
+    }
+
+    async def _run_submit_with_abort_guard(call_args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        submitted_tids: list[str] = []
         call_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
-            server._call_tool(tool_name, args)
+            server._call_tool(
+                tool_name,
+                call_args,
+                on_submitted=submitted_tids.append,
+                plugin_options=plugin_opts,
+            )
         )
         try:
             res = await asyncio.shield(call_task)
         except asyncio.CancelledError:
-            # 桥接被外部 abort 取消：若 submit 已在 Daemon 落库返回 task_id，立即补发 cancel 防孤儿
-            try:
-                done_res = await asyncio.wait_for(asyncio.shield(call_task), timeout=0.8)
-                payload = _extract_payload(done_res, bool(done_res.get("isError", False)))
-                tid = str(payload.get("task_id") or "")
-                if tid:
-                    await client.call("cancel", {"task_id": tid, "caller_id": caller_id}, timeout_sec=1.0, auto_start=False)
-            except Exception:
-                pass
+            # 若任务已合法落库拿到 task_id（说明正在 wait_seconds 等待窗口中被取消），仅结束等待不误杀后台任务；
+            # 若尚未拿到 task_id（取消发生在 submit RPC 竞态窗），补发 cancel 防止产生无主孤儿任务。
+            if not submitted_tids:
+                try:
+                    done_res = await asyncio.wait_for(asyncio.shield(call_task), timeout=0.8)
+                    payload_c = _extract_payload(done_res, bool(done_res.get("isError", False)))
+                    tid = str(payload_c.get("task_id") or "")
+                    if tid:
+                        await client.call("cancel", {"task_id": tid, "caller_id": caller_id}, timeout_sec=1.0, auto_start=False)
+                except Exception:
+                    pass
+            else:
+                call_task.cancel()
             raise
-    else:
-        res = await server._call_tool(tool_name, args)
+        is_err = bool(res.get("isError", False))
+        return _extract_payload(res, is_err), is_err
 
+    if tool_name in {"submit", "submit_followup"}:
+        t_begin = time.monotonic()
+        payload, is_error = await _run_submit_with_abort_guard(args)
+        # 若显式开启了 autoPrepareSlot=true，且新任务因已授权目录尚无槽位(no_slots)失败，自动建 1 槽并重试一次
+        if (
+            tool_name == "submit"
+            and auto_prepare_slot
+            and is_error
+            and int(payload.get("code") or 0) == int(ExitCode.UNMOUNTED_OR_NO_SLOT)
+            and payload.get("slot_status") == "no_slots"
+        ):
+            prep_resp = await client.call(
+                "prepare_pool",
+                {"project_dir": args["dir"], "count": 1, "name": ""},
+                timeout_sec=35.0,
+            )
+            if not prep_resp.get("ok"):
+                err_out = dict(prep_resp)
+                err_out["auto_prepare_attempted"] = True
+                return err_out, True
+            elapsed = time.monotonic() - t_begin
+            retry_args = dict(args)
+            orig_wait = _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
+            if orig_wait > 0.0:
+                retry_args["wait_seconds"] = round(max(0.0, min(orig_wait, 40.0 - elapsed)), 2)
+            payload, is_error = await _run_submit_with_abort_guard(retry_args)
+            created_list = prep_resp.get("created") or []
+            if created_list:
+                payload = dict(payload)
+                payload["auto_prepared_slot"] = created_list[0]
+        return payload, is_error
+
+    res = await server._call_tool(tool_name, args, plugin_options=plugin_opts)
     is_error = bool(res.get("isError", False))
     payload = _extract_payload(res, is_error)
     return payload, is_error
@@ -190,10 +490,10 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         if not raw.strip():
-            raise ValueError("空桥接请求")
+            raise ValueError("Empty bridge request.")
         req = _strict_json_loads(raw)
         if not isinstance(req, dict):
-            raise ValueError("桥接请求必须为 JSON 对象")
+            raise ValueError("Bridge request must be a JSON object.")
         state_override = os.environ.get("GEMINI_AGENT_STATE_DIR", "").strip() or None
         cfg = AgentConfig.load(state_override)
         payload, is_error = asyncio.run(_run_main_async(req, cfg))

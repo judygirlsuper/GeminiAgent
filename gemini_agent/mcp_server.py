@@ -16,14 +16,15 @@ import json
 import math
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from gemini_agent import __version__
-from gemini_agent.config import AgentConfig, canonical_path, format_cli_command
+from gemini_agent.config import AgentConfig, canonical_path
 from gemini_agent.daemon import DaemonClient, MAX_IPC_LINE_BYTES, _strict_json_loads
-from gemini_agent.models import ExitCode, SlotState
+from gemini_agent.models import ExitCode, TaskState
 
 SERVER_INFO = {"name": "gemini-agent", "version": __version__}
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -44,6 +45,7 @@ TOOLS: list[dict[str, Any]] = [
                 "allow_dirty_base": {"type": "boolean", "description": "worktree 模式下允许基于脏主仓的 HEAD 创建工作树", "default": False},
                 "reserve_minutes": {"type": "number", "description": "完成后保留槽位供追问的分钟数（默认 0，立即回池）", "default": 0},
                 "quality_gate": {"type": "boolean", "description": "是否启用五段式质量门禁标记", "default": False},
+                "wait_seconds": {"type": "number", "description": "可选短等待窗口（0..30 秒，默认 0）：窗口内完成则一步附带结果返回，超窗口仍在跑则无缝返回 task_id 转异步", "default": 0},
             },
             "required": ["dir", "brief_text"],
             "additionalProperties": False,
@@ -60,6 +62,7 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string", "description": "追问内容"},
                 "timeout_minutes": {"type": "number", "description": "总超时（分钟），默认 15", "default": 15},
                 "reserve_minutes": {"type": "number", "description": "完成后保留分钟数，默认 0", "default": 0},
+                "wait_seconds": {"type": "number", "description": "可选短等待窗口（0..30 秒，默认 0）：窗口内完成则一步附带结果返回，超窗口仍在跑则无缝返回 task_id 转异步", "default": 0},
             },
             "required": ["conv_id", "dir", "text"],
             "additionalProperties": False,
@@ -72,6 +75,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "任务 ID"},
+                "wait_seconds": {"type": "number", "description": "可选长轮询等待秒数（0..30，默认 0）：提前结束于终态或 waiting_approval", "default": 0},
             },
             "required": ["task_id"],
             "additionalProperties": False,
@@ -163,7 +167,7 @@ def _tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str
 def _require_str(args: dict[str, Any], key: str) -> str:
     val = args.get(key)
     if not isinstance(val, str) or not val.strip():
-        raise ValueError(f"参数 `{key}` 必须为非空字符串")
+        raise ValueError(f"Parameter `{key}` must be a non-empty string.")
     return val
 
 
@@ -172,10 +176,10 @@ def _optional_number(args: dict[str, Any], key: str, default: float, *, lo: floa
         return default
     val = args[key]
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"参数 `{key}` 必须为数字")
+        raise ValueError(f"Parameter `{key}` must be a number.")
     f = float(val)
     if not math.isfinite(f) or f < lo or f > hi:
-        raise ValueError(f"参数 `{key}` 超出合法范围 [{lo}, {hi}]")
+        raise ValueError(f"Parameter `{key}` is out of valid range [{lo}, {hi}].")
     return f
 
 
@@ -184,9 +188,9 @@ def _optional_int(args: dict[str, Any], key: str, default: int, *, lo: int = 0, 
         return default
     val = args[key]
     if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"参数 `{key}` 必须为整数")
+        raise ValueError(f"Parameter `{key}` must be an integer.")
     if val < lo or val > hi:
-        raise ValueError(f"参数 `{key}` 超出合法范围 [{lo}, {hi}]")
+        raise ValueError(f"Parameter `{key}` is out of valid range [{lo}, {hi}].")
     return val
 
 
@@ -195,8 +199,133 @@ def _optional_bool(args: dict[str, Any], key: str, default: bool) -> bool:
         return default
     val = args[key]
     if not isinstance(val, bool):
-        raise ValueError(f"参数 `{key}` 必须为布尔值")
+        raise ValueError(f"Parameter `{key}` must be a boolean.")
     return val
+
+
+def build_capabilities_checklist(
+    doc: dict[str, Any],
+    guardrails_snap: Optional[dict[str, Any]],
+    *,
+    allow_prepare_pool: Optional[bool] = None,
+    auto_prepare_slot: Optional[bool] = None,
+) -> dict[str, Any]:
+    """将嵌套 doctor/guardrails 诊断压平为模型和用户一眼可读的 ready/checks/next_steps 体检卡。"""
+    ax_info = doc.get("ax_helper") if isinstance(doc.get("ax_helper"), dict) else {}
+    swiftc_info = doc.get("swiftc") if isinstance(doc.get("swiftc"), dict) else {}
+    sql_info = doc.get("sqlite") if isinstance(doc.get("sqlite"), dict) else {}
+    gs = guardrails_snap if isinstance(guardrails_snap, dict) else {}
+
+    host_app = str(ax_info.get("host_app") or "")
+    swiftc_ok = bool(swiftc_info.get("ok", True))
+    trusted = ax_info.get("trusted")
+    installed = ax_info.get("gemini_installed")
+    running = ax_info.get("gemini_running")
+    has_win = ax_info.get("main_window_available")
+    sidebar_vis = ax_info.get("sidebar_visible")
+    acct_state = str(ax_info.get("account_state") or "unknown")
+    acct_ok = acct_state in {"resolved", "single_account_verified"}
+    circuit_open = bool(gs.get("circuit_open", False))
+
+    next_steps: list[str] = []
+
+    if not swiftc_ok:
+        next_steps.append("Install Xcode Command Line Tools: run `xcode-select --install`.")
+
+    if trusted is False:
+        target_host = host_app or "Magpie.app"
+        next_steps.append(
+            f"Grant macOS Accessibility permission to {target_host} in System Settings -> Privacy & Security -> Accessibility "
+            f'(quick open: `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`), '
+            f"then restart {target_host} if it still reports untrusted."
+        )
+
+    if installed is False:
+        gemini_status = "not_installed"
+        next_steps.append("Install macOS Gemini.app at /Applications/Gemini.app.")
+    elif running is False:
+        gemini_status = "not_running"
+        next_steps.append("Launch /Applications/Gemini.app and keep its main window and left sidebar visible.")
+    elif has_win is False:
+        gemini_status = "no_main_window"
+        next_steps.append("Open a Gemini.app main window (it can remain in the background).")
+    elif installed is True and running is True and has_win is True:
+        gemini_status = "ok"
+    else:
+        gemini_status = "unknown"
+
+    if sidebar_vis is True:
+        sidebar_status = "ok"
+    elif sidebar_vis is False:
+        sidebar_status = "collapsed"
+        next_steps.append("Expand the left sidebar in Gemini.app (strict-background mode never auto-expands UI).")
+    else:
+        sidebar_status = "unknown"
+
+    if not acct_ok and trusted is not False:
+        next_steps.append("Sign in to a single active account in Gemini.app (or set GEMINI_AGENT_USER_ALIAS if multiple accounts exist).")
+
+    if circuit_open:
+        next_steps.append("Safety circuit breaker is open. Inspect recent errors and call manage_pool(action='reset_circuit') to reset it.")
+
+    slots_total = int(doc.get("slots_count") or 0)
+    slots_by_state = doc.get("slots_by_state") if isinstance(doc.get("slots_by_state"), dict) else {}
+    avail_count = int(slots_by_state.get("available") or 0)
+    quarantined_count = int(slots_by_state.get("quarantined") or 0)
+
+    if quarantined_count > 0:
+        next_steps.append(
+            f"{quarantined_count} slot(s) are quarantined. Inspect slots_summary and call manage_pool(action='unquarantine', conv_id=...) if healthy."
+        )
+
+    ready = bool(
+        sql_info.get("ok", True)
+        and swiftc_ok
+        and trusted is True
+        and gemini_status == "ok"
+        and sidebar_status == "ok"
+        and acct_ok
+        and not circuit_open
+    )
+
+    if ready and avail_count == 0 and slots_total == 0:
+        if auto_prepare_slot:
+            next_steps.append(
+                "Environment is ready (autoPrepareSlot=true). Authorize your project folder in Gemini.app, then call submit(dir, brief_text, wait_seconds=25)."
+            )
+        elif allow_prepare_pool:
+            next_steps.append(
+                "Environment is ready. Authorize your project folder in Gemini.app, call prepare_pool(dir) once, then call submit(dir, brief_text, wait_seconds=25)."
+            )
+        else:
+            next_steps.append(
+                "Environment is ready, but no slots exist yet. Authorize your project folder in Gemini.app, enable allowPreparePool=true (or autoPrepareSlot=true) in Magpie plugin options, or run prepare-pool via CLI."
+            )
+    elif ready and not next_steps:
+        next_steps.append("Environment is ready. Call submit(dir, brief_text, wait_seconds=25) to run a background task in Gemini.app.")
+
+    checks = {
+        "sqlite": "ok" if sql_info.get("ok", True) else "error",
+        "swiftc": "ok" if swiftc_ok else "missing",
+        "accessibility": "ok" if trusted is True else ("missing" if trusted is False else "unknown"),
+        "gemini_app": gemini_status,
+        "sidebar": sidebar_status,
+        "account": "ok" if acct_ok else acct_state,
+        "guardrails": "circuit_open" if circuit_open else "ok",
+        "slots": {"total": slots_total, "by_state": slots_by_state},
+    }
+    out: dict[str, Any] = {
+        "ready": ready,
+        "host_app": host_app or None,
+        "checks": checks,
+        "next_steps": next_steps,
+    }
+    if allow_prepare_pool is not None or auto_prepare_slot is not None:
+        out["plugin_options"] = {
+            "allow_prepare_pool": bool(allow_prepare_pool),
+            "auto_prepare_slot": bool(auto_prepare_slot),
+        }
+    return out
 
 
 def _is_valid_jsonrpc_id(val: Any) -> bool:
@@ -341,7 +470,7 @@ class AsyncMcpServer:
             except asyncio.CancelledError:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32800, "message": "Request cancelled"}}
             except Exception as exc:
-                return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result({"ok": False, "error": f"工具执行异常：{exc}"}, is_error=True)}
+                return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result({"ok": False, "error": f"Tool execution error: {exc}"}, is_error=True)}
 
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
@@ -354,12 +483,13 @@ class AsyncMcpServer:
     ) -> Optional[dict[str, Any]]:
         """守护进程未运行时执行无副作用预检；若条件不满足则快速拒单且绝不拉起常驻守护进程。"""
         if not brief_text or not brief_text.strip():
-            return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "brief_text 不能为空"}
+            return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "brief_text must not be empty."}
         cproj = canonical_path(project_dir)
         if not Path(cproj).is_dir():
-            return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"项目目录不存在：{cproj}"}
+            return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Project directory does not exist: {cproj}"}
 
         from gemini_agent.ax_client import AXClient
+        from gemini_agent.scheduler import evaluate_ax_check_result, evaluate_slot_preflight
         from gemini_agent.store import StateStore
 
         if self.config.db_path.is_file():
@@ -382,66 +512,127 @@ class AsyncMcpServer:
             return {
                 "ok": False,
                 "code": int(data_m.get("code") or rc_m or ExitCode.UNMOUNTED_OR_NO_SLOT),
-                "error": str(data_m.get("error") or "目标目录未授权或账号不明"),
+                "error": str(
+                    data_m.get("error")
+                    or f"Project directory {cproj} is not authorized in Gemini.app or active account is ambiguous."
+                ),
                 "account_state": data_m.get("account_state"),
             }
         acct = str(data_m.get("active_user_alias") or "")
         rc_c, data_c = await asyncio.get_running_loop().run_in_executor(None, ax.check)
-        if data_c.get("trusted") is False:
-            return {
-                "ok": False,
-                "code": int(ExitCode.MISSING_ACCESSIBILITY),
-                "error": str(data_c.get("error") or "缺少 macOS 辅助功能权限"),
-                "host_app": data_c.get("host_app"),
-            }
-        if data_c.get("gemini_installed") is False or data_c.get("gemini_running") is False or data_c.get("main_window_available") is False:
-            return {
-                "ok": False,
-                "code": int(ExitCode.APP_UNAVAILABLE),
-                "error": str(data_c.get("error") or "Gemini.app 未运行或主窗口不可用"),
-            }
-        if data_c.get("sidebar_visible") is False:
-            return {
-                "ok": False,
-                "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
-                "error": "Gemini.app 侧边栏未展开，请在 Gemini.app 中保持左侧边栏可见",
-            }
-        if rc_c != 0 or not data_c.get("ok"):
-            return {
-                "ok": False,
-                "code": int(data_c.get("code") or rc_c or ExitCode.APP_UNAVAILABLE),
-                "error": str(data_c.get("error") or "Gemini.app 环境预检失败"),
-                "host_app": data_c.get("host_app"),
-            }
+        ax_err = evaluate_ax_check_result(rc_c, data_c)
+        if ax_err is not None:
+            return ax_err
 
-        if not conv_id:
-            existing = st.list_slots(account_alias=acct, canonical_project=cproj) if st is not None else []
-            if not existing:
-                prep_cmd = format_cli_command("prepare-pool", "--project", cproj, "--count", "1", "--json")
-                return {
-                    "ok": False,
-                    "code": int(ExitCode.UNMOUNTED_OR_NO_SLOT),
-                    "slot_status": "no_slots",
-                    "error": (
-                        f"项目 {cproj} 尚无专属后台槽位（strict-background 严禁自动弹窗建槽）。"
-                        f"如使用 Magpie 插件请先启用选项 allowPreparePool=true 后调用 prepare_pool，"
-                        f"或在终端运行：{prep_cmd}"
-                    ),
-                }
-            max_turns = self.config.guardrails.slot_max_turns
-            has_usable = any(s.state in {SlotState.AVAILABLE, SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING} and (s.state != SlotState.AVAILABLE or s.turns < max_turns) for s in existing)
-            if not has_usable:
-                pool_cmd = format_cli_command("pool-status", "--json")
-                return {
-                    "ok": False,
-                    "code": int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED),
-                    "slot_status": "all_retired_or_quarantined",
-                    "error": (
-                        f"项目 {cproj} 的槽位均已达到轮数上限(retired)或处于异常隔离态(quarantined)，"
-                        f"请先调用 capabilities 查看槽位概要，或在终端运行 {pool_cmd} 核查后显式补槽或解除隔离"
-                    ),
-                }
-        return None
+        return evaluate_slot_preflight(
+            st,
+            account_alias=acct,
+            canonical_project=cproj,
+            max_turns=self.config.guardrails.slot_max_turns,
+            conv_id=conv_id,
+            caller_id=self.caller_id,
+        )
+
+    async def _wait_and_enrich_submit_result(
+        self,
+        submit_resp: dict[str, Any],
+        *,
+        wait_seconds: float,
+        isolation: str = "none",
+    ) -> tuple[dict[str, Any], bool]:
+        """当 submit / submit_followup 传入 wait_seconds > 0 时，在受控窗口内等待并直返结果或优雅降级异步。"""
+        if not submit_resp.get("ok") or wait_seconds <= 0.0:
+            return submit_resp, not bool(submit_resp.get("ok"))
+
+        tid = str(submit_resp.get("task_id") or "")
+        if not tid:
+            return submit_resp, False
+
+        t0 = time.monotonic()
+        wait_resp = await self.client.call(
+            "wait_task",
+            {
+                "task_id": tid,
+                "caller_id": self.caller_id,
+                "timeout_sec": wait_seconds,
+                "stop_on_waiting_approval": True,
+            },
+            timeout_sec=wait_seconds + 8.0,
+            auto_start=False,
+        )
+        waited = round(time.monotonic() - t0, 2)
+        out = dict(submit_resp)
+        out["waited_seconds"] = waited
+
+        if not wait_resp.get("ok") or not isinstance(wait_resp.get("task"), dict):
+            out["completed"] = False
+            return out, False
+
+        task = wait_resp["task"]
+        state_val = str(task.get("state") or out.get("state") or "")
+        out["state"] = state_val
+        if task.get("conv_id"):
+            out["conv_id"] = task["conv_id"]
+
+        try:
+            is_terminal = TaskState(state_val).is_terminal
+        except ValueError:
+            is_terminal = bool(wait_resp.get("completed", False))
+        out["completed"] = is_terminal
+
+        if not is_terminal:
+            if state_val == TaskState.WAITING_APPROVAL.value:
+                out["waiting_tool_name"] = task.get("waiting_tool_name")
+                view = await self.client.call(
+                    "get_task",
+                    {"task_id": tid, "caller_id": self.caller_id},
+                    timeout_sec=5.0,
+                    auto_start=False,
+                )
+                if view.get("approval_hint"):
+                    out["approval_hint"] = view["approval_hint"]
+                if view.get("slot_name"):
+                    out["slot_name"] = view["slot_name"]
+            else:
+                out["hint"] = (
+                    f"Task is still {state_val} after {waited:.1f}s; continue asynchronously with "
+                    f"get_task(task_id='{tid}', wait_seconds=25) and then get_result(task_id='{tid}')."
+                )
+            return out, False
+
+        # 任务已在等待窗口内进入终态：尝试顺带读取首屏结果快照
+        out["exit_code"] = task.get("exit_code")
+        out["protocol_delivered"] = task.get("protocol_delivered")
+        if task.get("worktree_path"):
+            out["worktree_path"] = task.get("worktree_path")
+            out["worktree_preserved"] = task.get("worktree_preserved")
+
+        if state_val == TaskState.COMPLETED.value:
+            res_page = await self.client.call(
+                "get_result",
+                {
+                    "task_id": tid,
+                    "caller_id": self.caller_id,
+                    "offset_chars": 0,
+                    "max_chars": 32768,
+                    "include_patch": isolation == "worktree",
+                },
+                timeout_sec=10.0,
+                auto_start=False,
+            )
+            if res_page.get("ok"):
+                out["result"] = res_page.get("result")
+                if "patch" in res_page:
+                    out["patch"] = res_page.get("patch")
+                if res_page.get("slot_name"):
+                    out["slot_name"] = res_page["slot_name"]
+            return out, False
+
+        # 终态失败 / 超时 / 取消：保留 task_id 与原因，标记 isError=True 便于代理立即感知
+        out["ok"] = False
+        out["code"] = int(task.get("exit_code") or ExitCode.INTERNAL_ERROR)
+        out["error"] = str(task.get("error") or f"Task ended in state: {state_val}")
+        return out, True
 
     async def _call_tool(
         self,
@@ -450,15 +641,18 @@ class AsyncMcpServer:
         *,
         progress_token: Any = None,
         req_id: Any = None,
+        on_submitted: Optional[Callable[[str], None]] = None,
+        plugin_options: Optional[dict[str, bool]] = None,
     ) -> dict[str, Any]:
         if name == "submit":
             project_dir = _require_str(args, "dir")
             brief_text = _require_str(args, "brief_text")
             timeout_min = _optional_number(args, "timeout_minutes", 15.0, lo=0.1, hi=60.0)
             reserve_min = _optional_number(args, "reserve_minutes", 0.0, lo=0.0, hi=60.0)
+            wait_sec = _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
             isolation = str(args.get("isolation") or "none")
             if isolation not in ("none", "worktree"):
-                raise ValueError("参数 `isolation` 仅支持 none 或 worktree")
+                raise ValueError("Parameter `isolation` must be 'none' or 'worktree'.")
             if await self.client.ping(timeout_sec=1.0) is None:
                 preflight_err = await self._preflight_submit_when_daemon_stopped(
                     project_dir=project_dir,
@@ -479,7 +673,14 @@ class AsyncMcpServer:
                     "enable_quality_gate": _optional_bool(args, "quality_gate", False),
                 },
             )
-            return _tool_result(resp, is_error=not bool(resp.get("ok")))
+            if resp.get("ok") and resp.get("task_id") and on_submitted is not None:
+                on_submitted(str(resp["task_id"]))
+            final_resp, is_err = await self._wait_and_enrich_submit_result(
+                resp,
+                wait_seconds=wait_sec,
+                isolation=isolation,
+            )
+            return _tool_result(final_resp, is_error=is_err)
 
         if name == "submit_followup":
             conv_id = _require_str(args, "conv_id")
@@ -487,6 +688,7 @@ class AsyncMcpServer:
             text = _require_str(args, "text")
             timeout_min = _optional_number(args, "timeout_minutes", 15.0, lo=0.1, hi=60.0)
             reserve_min = _optional_number(args, "reserve_minutes", 0.0, lo=0.0, hi=60.0)
+            wait_sec = _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
             if await self.client.ping(timeout_sec=1.0) is None:
                 preflight_err = await self._preflight_submit_when_daemon_stopped(
                     project_dir=project_dir,
@@ -506,13 +708,33 @@ class AsyncMcpServer:
                     "reserve_sec": reserve_min * 60.0,
                 },
             )
-            return _tool_result(resp, is_error=not bool(resp.get("ok")))
+            if resp.get("ok") and resp.get("task_id") and on_submitted is not None:
+                on_submitted(str(resp["task_id"]))
+            final_resp, is_err = await self._wait_and_enrich_submit_result(
+                resp,
+                wait_seconds=wait_sec,
+                isolation="none",
+            )
+            return _tool_result(final_resp, is_error=is_err)
 
         if name == "get_task":
             task_id = _require_str(args, "task_id")
+            wait_sec = _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
             resp: Optional[dict[str, Any]] = None
             if await self.client.ping(timeout_sec=1.0) is not None:
                 try:
+                    if wait_sec > 0.0:
+                        await self.client.call(
+                            "wait_task",
+                            {
+                                "task_id": task_id,
+                                "caller_id": self.caller_id,
+                                "timeout_sec": wait_sec,
+                                "stop_on_waiting_approval": True,
+                            },
+                            timeout_sec=wait_sec + 6.0,
+                            auto_start=False,
+                        )
                     resp = await self.client.call(
                         "get_task",
                         {"task_id": task_id, "caller_id": self.caller_id},
@@ -523,7 +745,7 @@ class AsyncMcpServer:
             if resp is None:
                 # 纯只读查询绝不拉起常驻守护进程：无活跃 Daemon 时直接在进程内读 SQLite
                 if not self.config.db_path.is_file():
-                    resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"任务不存在：{task_id}"}
+                    resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Task not found: {task_id}"}
                 else:
                     from gemini_agent.scheduler import TaskScheduler
 
@@ -532,6 +754,13 @@ class AsyncMcpServer:
                         resp = sched.get_task_view(task_id, caller_id=self.caller_id)
                     finally:
                         await sched.shutdown()
+            if resp.get("ok") and isinstance(resp.get("task"), dict):
+                t_state = str(resp["task"].get("state") or "")
+                try:
+                    is_term = TaskState(t_state).is_terminal
+                except ValueError:
+                    is_term = False
+                resp["result_ready"] = bool(is_term and resp["task"].get("result_snapshot_path"))
             return _tool_result(resp, is_error=not bool(resp.get("ok")))
 
         if name == "get_result":
@@ -557,7 +786,7 @@ class AsyncMcpServer:
                     resp = None
             if resp is None:
                 if not self.config.db_path.is_file():
-                    resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"任务不存在：{task_id}"}
+                    resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Task not found: {task_id}"}
                 else:
                     from gemini_agent.scheduler import TaskScheduler
 
@@ -576,6 +805,41 @@ class AsyncMcpServer:
 
         if name == "cancel":
             task_id = _require_str(args, "task_id")
+            if await self.client.ping(timeout_sec=1.0) is None:
+                if not self.config.db_path.is_file():
+                    return _tool_result(
+                        {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Task not found: {task_id}"},
+                        is_error=True,
+                    )
+                from gemini_agent.store import StateStore
+
+                st = StateStore(self.config.db_path)
+                rec = st.get_task(task_id, allow_all_callers=True)
+                if rec is None:
+                    return _tool_result(
+                        {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Task not found: {task_id}"},
+                        is_error=True,
+                    )
+                if rec.caller_id != self.caller_id:
+                    return _tool_result(
+                        {
+                            "ok": False,
+                            "code": int(ExitCode.CALLER_FORBIDDEN),
+                            "error": "Permission denied: cannot cancel another caller's task.",
+                        },
+                        is_error=True,
+                    )
+                if rec.state.is_terminal:
+                    return _tool_result(
+                        {
+                            "ok": True,
+                            "code": 0,
+                            "task_id": task_id,
+                            "state": rec.state.value,
+                            "message": "Task already finished.",
+                        },
+                        is_error=False,
+                    )
             resp = await self.client.call("cancel", {"task_id": task_id, "caller_id": self.caller_id})
             return _tool_result(resp, is_error=not bool(resp.get("ok")))
 
@@ -600,9 +864,21 @@ class AsyncMcpServer:
                     guardrails_snap = sched.store.check_guardrails(self.config.guardrails).snapshot
                 finally:
                     await sched.shutdown()
+            opts = plugin_options or {}
+            checklist = build_capabilities_checklist(
+                doc,
+                guardrails_snap,
+                allow_prepare_pool=opts.get("allow_prepare_pool"),
+                auto_prepare_slot=opts.get("auto_prepare_slot"),
+            )
             return _tool_result(
                 {
                     "ok": True,
+                    "ready": checklist["ready"],
+                    "host_app": checklist["host_app"],
+                    "checks": checklist["checks"],
+                    "next_steps": checklist["next_steps"],
+                    **({"plugin_options": checklist["plugin_options"]} if "plugin_options" in checklist else {}),
                     "server": SERVER_INFO,
                     "policy": "strict-background",
                     "tool_approval_default": "manual",

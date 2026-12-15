@@ -182,7 +182,7 @@ class TestStoreAndPolicy(unittest.TestCase):
             )
         dec2 = self.store.check_guardrails(gr, now=now + 20.0)
         self.assertFalse(dec2.allowed)
-        self.assertIn("并发上限", dec2.reason)
+        self.assertIn("concurrency limit", dec2.reason.lower())
 
         # 连续 2 次同类失败触发熔断
         self.store.record_guardrail_outcome(success=False, failure_kind="badge_failed", streak_limit=2, now=now + 20)

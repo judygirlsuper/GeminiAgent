@@ -441,6 +441,244 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
                 await idle_daemon.stop()
                 serve_task.cancel()
 
+    async def test_cold_build_missing_swiftc_and_compile_error_fail_fast(self) -> None:
+        """缺少 swiftc 或后台编译报错时必须毫秒级返回真实错误，绝不傻等 35s 谎报仍在编译。"""
+        cold_state = self.tmp / "cold_build_fail_state"
+        cold_cfg = AgentConfig(
+            state_dir=cold_state,
+            guardrails=self.cfg.guardrails,
+            diagnostic_log_dir=self.tmp / "empty_logs",
+            chatinfo_cache_root=self.tmp / "empty_cache",
+            app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
+        )
+        t0 = asyncio.get_running_loop().time()
+        with mock.patch.object(shutil, "which", return_value=None):
+            payload, is_err = await execute_bridge_request(
+                {"tool": "capabilities", "arguments": {}, "caller_id": "claude"},
+                config=cold_cfg,
+            )
+        elapsed = asyncio.get_running_loop().time() - t0
+        self.assertTrue(is_err)
+        self.assertEqual(payload["code"], int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR))
+        self.assertEqual(payload["reason"], "missing_swiftc")
+        self.assertFalse(payload["building_native_helper"])
+        self.assertIn("xcode-select --install", payload["error"])
+        self.assertLess(elapsed, 3.0)
+
+        # 模拟后台编译异步写入 failed 状态，轮询循环立即中止并透出真实编译错误
+        cold_state2 = self.tmp / "cold_build_err_state"
+        cold_cfg2 = AgentConfig(
+            state_dir=cold_state2,
+            guardrails=self.cfg.guardrails,
+            diagnostic_log_dir=self.tmp / "empty_logs",
+            chatinfo_cache_root=self.tmp / "empty_cache",
+            app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
+        )
+        ax2 = ax_client.AXClient(cold_cfg2)
+
+        def _fake_spawn_then_fail(_self: ax_client.AXClient) -> dict[str, object]:
+            _self._write_build_status("failed", reason="compile_failed", error="swiftc: mock SDK error")
+            return {"started": True, "ready": False, "pid": os.getpid()}
+
+        t1 = asyncio.get_running_loop().time()
+        with mock.patch.object(ax_client.AXClient, "spawn_background_build", _fake_spawn_then_fail):
+            payload2, is_err2 = await execute_bridge_request(
+                {"tool": "capabilities", "arguments": {}, "caller_id": "claude"},
+                config=cold_cfg2,
+            )
+        elapsed2 = asyncio.get_running_loop().time() - t1
+        self.assertTrue(is_err2)
+        self.assertEqual(payload2["reason"], "compile_failed")
+        self.assertIn("mock SDK error", payload2["error"])
+        self.assertLess(elapsed2, 3.0)
+        self.assertIsNotNone(ax2.read_build_status())
+
+    async def test_wait_seconds_inline_completion_and_async_fallback(self) -> None:
+        """submit(wait_seconds) 短任务一步直返结果；长任务满窗口优雅降级异步；get_task(wait_seconds) 支持长轮询。"""
+        cid = "sidebar.conversation.c_waitdemo11111111"
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id=cid,
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            display_name="[GA] proj",
+        )
+
+        # 1) 短任务：wait_seconds=5 内完成，一步拿到 completed + 内联 result
+        sub_inline, err_inline = await execute_bridge_request(
+            {
+                "tool": "submit",
+                "arguments": {"dir": str(self.proj), "brief_text": "fast inline", "wait_seconds": 5},
+                "caller_id": "claude",
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(err_inline, sub_inline)
+        self.assertTrue(sub_inline["ok"])
+        self.assertTrue(sub_inline["completed"])
+        self.assertEqual(sub_inline["state"], TaskState.COMPLETED.value)
+        self.assertIn(sub_inline["task_id"], sub_inline["result"]["content"])
+
+        # 2) 长任务：write_delay_sec=0.8 时 wait_seconds=0.2 满窗口仍运行，优雅返回 ok=True, completed=False, task_id
+        prev_delay = self.fake_ax.write_delay_sec
+        self.fake_ax.write_delay_sec = 0.8
+        try:
+            sub_slow, err_slow = await execute_bridge_request(
+                {
+                    "tool": "submit",
+                    "arguments": {"dir": str(self.proj), "brief_text": "slow task", "wait_seconds": 0.2},
+                    "caller_id": "claude",
+                },
+                config=self.cfg,
+                daemon_client=self.client,
+            )
+            self.assertFalse(err_slow, sub_slow)
+            self.assertTrue(sub_slow["ok"])
+            self.assertFalse(sub_slow["completed"])
+            tid_slow = sub_slow["task_id"]
+            self.assertTrue(tid_slow)
+
+            # 用 get_task(wait_seconds=5) 长轮询等到完成并标记 result_ready=True
+            gt_done, err_gt = await execute_bridge_request(
+                {"tool": "get_task", "arguments": {"task_id": tid_slow, "wait_seconds": 5}, "caller_id": "claude"},
+                config=self.cfg,
+                daemon_client=self.client,
+            )
+            self.assertFalse(err_gt, gt_done)
+            self.assertEqual(gt_done["task"]["state"], TaskState.COMPLETED.value)
+            self.assertTrue(gt_done["result_ready"])
+        finally:
+            self.fake_ax.write_delay_sec = prev_delay
+
+    async def test_auto_prepare_slot_and_manage_pool_and_checklist(self) -> None:
+        """验证 autoPrepareSlot 自动补槽直通、manage_pool 全维护动作与 capabilities 行动体检卡。"""
+        # 1) capabilities 返回顶层 ready / checks / next_steps / plugin_options
+        cap, cap_err = await execute_bridge_request(
+            {
+                "tool": "capabilities",
+                "arguments": {},
+                "caller_id": "claude",
+                "allow_prepare_pool": True,
+                "auto_prepare_slot": False,
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(cap_err)
+        self.assertIn("ready", cap)
+        self.assertIn("checks", cap)
+        self.assertIn("next_steps", cap)
+        self.assertTrue(cap["plugin_options"]["allow_prepare_pool"])
+        self.assertFalse(cap["plugin_options"]["auto_prepare_slot"])
+
+        # 2) autoPrepareSlot=True 对已授权但无槽的新项目自动建 1 槽并一次提交成功
+        fresh_proj = self.mount / "auto_prep_proj"
+        fresh_proj.mkdir()
+        sub_auto, err_auto = await execute_bridge_request(
+            {
+                "tool": "submit",
+                "arguments": {"dir": str(fresh_proj), "brief_text": "auto slot test", "wait_seconds": 5},
+                "caller_id": "claude",
+                "auto_prepare_slot": True,
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(err_auto, sub_auto)
+        self.assertTrue(sub_auto["ok"])
+        self.assertTrue(sub_auto["completed"])
+        self.assertIn("auto_prepared_slot", sub_auto)
+        auto_cid = sub_auto["auto_prepared_slot"]["conv_id"]
+
+        # 3) manage_pool: list -> unquarantine -> reset_circuit -> rename_slot (gated)
+        lst, lst_err = await execute_bridge_request(
+            {"tool": "manage_pool", "arguments": {"action": "list", "dir": str(fresh_proj)}, "caller_id": "claude"},
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(lst_err)
+        self.assertEqual(lst["slots_count"], 1)
+        self.assertEqual(lst["slots"][0]["conv_id"], auto_cid)
+
+        # 将槽位设为隔离态并打开熔断器，验证 manage_pool 均可直接恢复
+        from gemini_agent.models import SlotState
+
+        with self.scheduler.store._write_tx() as conn:
+            conn.execute(
+                "UPDATE slots SET state = ?, quarantine_reason = ? WHERE account_alias = ? AND conv_id = ?",
+                (SlotState.QUARANTINED.value, "manual_test", "user1", auto_cid),
+            )
+        self.scheduler.store.record_guardrail_outcome(success=False, failure_kind="test", streak_limit=1, force_open=True)
+        self.assertTrue(self.scheduler.store.get_guardrail_state()["circuit_open"])
+
+        unq, unq_err = await execute_bridge_request(
+            {"tool": "manage_pool", "arguments": {"action": "unquarantine", "conv_id": auto_cid}, "caller_id": "claude"},
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(unq_err, unq)
+        self.assertEqual(self.scheduler.store.get_slot("user1", auto_cid).state, SlotState.AVAILABLE)  # type: ignore[union-attr]
+
+        rst, rst_err = await execute_bridge_request(
+            {"tool": "manage_pool", "arguments": {"action": "reset_circuit"}, "caller_id": "claude"},
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertFalse(rst_err, rst)
+        self.assertFalse(self.scheduler.store.get_guardrail_state()["circuit_open"])
+
+        # rename_slot 默认拒绝 (code=12)
+        ren_deny, ren_deny_err = await execute_bridge_request(
+            {
+                "tool": "manage_pool",
+                "arguments": {"action": "rename_slot", "conv_id": auto_cid, "name": "[GA] renamed"},
+                "caller_id": "claude",
+            },
+            config=self.cfg,
+            daemon_client=self.client,
+        )
+        self.assertTrue(ren_deny_err)
+        self.assertEqual(ren_deny["code"], int(ExitCode.STRICT_BACKGROUND_BLOCKED))
+
+    async def test_stopped_daemon_followup_preflight_and_cancel_do_not_spawn_daemon(self) -> None:
+        """守护进程未运行时：submit_followup 缺/坏 conv_id 与 cancel 查不存在任务均绝不拉起常驻进程。"""
+        no_daemon_state = self.tmp / "stopped_daemon_preflight"
+        nd_cfg = AgentConfig(
+            state_dir=no_daemon_state,
+            guardrails=self.cfg.guardrails,
+            diagnostic_log_dir=self.tmp / "empty_logs",
+            chatinfo_cache_root=self.tmp / "empty_cache",
+            app_settings_store=self.tmp / "missing_settings.store",
+            local_mcp_store=self.tmp / "missing_local_mcp.store",
+        )
+        mcp = AsyncMcpServer(nd_cfg, caller_id="magpie_claude")
+        with mock.patch("gemini_agent.ax_client.AXClient", return_value=self.fake_ax):
+            fu_err = await mcp._call_tool(
+                "submit_followup",
+                {"conv_id": "sidebar.conversation.c_missing", "dir": str(self.proj), "text": "follow up"},
+            )
+            self.assertTrue(fu_err["isError"])
+            body = json.loads(fu_err["content"][0]["text"])
+            self.assertEqual(body["slot_status"], "not_found")
+            self.assertFalse(nd_cfg.socket_path.exists(), "invalid followup must not spawn daemon")
+
+        c_miss = await mcp._call_tool("cancel", {"task_id": "task_does_not_exist"})
+        self.assertTrue(c_miss["isError"])
+        self.assertFalse(nd_cfg.socket_path.exists(), "cancel on missing task must not spawn daemon")
+
+        # 无守护进程时 manage_pool(list/reset_circuit) 也不拉起守护进程
+        mp_list, mp_err = await execute_bridge_request(
+            {"tool": "manage_pool", "arguments": {"action": "list"}, "caller_id": "claude"},
+            config=nd_cfg,
+            daemon_client=DaemonClient(nd_cfg),
+        )
+        self.assertFalse(mp_err)
+        self.assertEqual(mp_list["slots_count"], 0)
+        self.assertFalse(nd_cfg.socket_path.exists(), "manage_pool list must not spawn daemon")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,8 +87,8 @@ magpie plugin add github:judygirlsuper/GeminiAgent
 # 接入 Claude Code（一次性将 Magpie 工具端点加入用户级 HTTP MCP）：
 claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
 
-# 推荐开启按需自动建槽（否则首次新项目需手动跑 CLI prepare-pool）：
-magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true}'
+# 推荐开启按需建槽（allowPreparePool）或新项目首单自动建槽（autoPrepareSlot）：
+magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
 
 # 方式 B：导入到 Magpie Library（完整保留 stdio MCP + 编排 Skill + gemini-worker 子代理）
 magpie library plugin import judygirlsuper/GeminiAgent
@@ -98,7 +98,7 @@ magpie library project plugin on . gemini-agent
 ```
 
 > **方式 A 与方式 B 核心区别（Claude Code 用户必看）**：
-> - **方式 A（`tools` 插件）**：精简轻量，只暴露 8 个异步工具，**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
+> - **方式 A（`tools` 插件）**：精简轻量，暴露 9 个适配 55s 超时的工具（`submit` / `submit_followup` / `get_task` 均支持 `wait_seconds` 0..30s 短等待直返结果与优雅降级异步；`manage_pool` 支持零终端查看槽位、解除隔离与重置熔断器），**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
 > - **方式 B（Library 插件）**：完整包含 stdio MCP + Skill + `gemini-worker`（含同步 `dispatch` / `followup`），日常生产力最全。
 
 在 Magpie 桌面端界面中，也可以进入 **Library › Claude plugins**，直接粘贴 `judygirlsuper/GeminiAgent`（或完整 GitHub 仓库地址）一键安装并在线拉取更新。
@@ -155,12 +155,13 @@ python3 -m gemini_agent.cli daemon stop --json
 
 | MCP 工具 | 用途 | 关键参数 |
 |---|---|---|
-| `submit` | **推荐**异步提交后台任务，立即返回 `task_id` | `dir`, `brief_text`, `isolation` (`none`/`worktree`), `timeout_minutes`, `reserve_minutes`, `allow_dirty_base`, `quality_gate` |
-| `submit_followup` | 异步在同项目已有会话（`conv_id`）中继续追问 | `conv_id`, `dir`, `text`, `timeout_minutes`, `reserve_minutes` |
-| `get_task` | 查询指定 `task_id` 的实时状态、等待审批工具名与审计事件 | `task_id` |
+| `submit` | **推荐**异步提交后台任务；可选 `wait_seconds`（0..30s）实现短任务一步直返结果、长任务无缝降级 `task_id` | `dir`, `brief_text`, `wait_seconds`, `isolation` (`none`/`worktree`), `timeout_minutes`, `reserve_minutes`, `allow_dirty_base`, `quality_gate` |
+| `submit_followup` | 异步在同项目已有会话（`conv_id`）中继续追问（同样支持 `wait_seconds` 0..30s） | `conv_id`, `dir`, `text`, `wait_seconds`, `timeout_minutes`, `reserve_minutes` |
+| `get_task` | 查询指定 `task_id` 的实时状态、等待审批工具名与审计事件（支持 `wait_seconds` 0..30s 长轮询） | `task_id`, `wait_seconds` |
 | `get_result` | 分页读取终态不可变快照（可选附带 `worktree` 补丁） | `task_id`, `offset_chars`, `max_chars`, `include_patch` |
 | `cancel` | 取消任务并尝试有序停止对应 `Gemini.app` 会话 | `task_id` |
-| `capabilities` | 纯只读环境体检、策略状态、护栏配额与观测器健康度 | 无 |
+| `capabilities` | 纯只读环境体检卡（含 `ready` / `checks` / `next_steps`）、策略状态、槽位概要与护栏配额 | 无 |
+| `manage_pool` | *(Magpie `tools` 插件)* 零终端槽位列表、解除隔离、重置熔断器与可选槽位重命名 | `action` (`list`/`unquarantine`/`reset_circuit`/`rename_slot`), `dir`, `conv_id`, `name` |
 | `dispatch` | 同步派发并等待终态返回结果（仅独立 stdio MCP 提供；Magpie `tools` 因 55s 超时限制仅暴露异步契约） | `dir`, `brief_text`, `timeout`, `isolation` |
 | `followup` | 同步在已有会话追问并等待终态返回（仅独立 stdio MCP 提供） | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | 查看当前调用者的在跑或历史任务列表 | `all` |
