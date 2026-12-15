@@ -129,7 +129,7 @@ class GuardrailConfig:
     max_tasks_per_hour: int = 20
     max_tasks_per_day: int = 80
     circuit_breaker_failure_streak: int = 3
-    slot_max_turns: int = 10
+    slot_max_turns: int = 25
     default_timeout_sec: float = 900.0
     max_timeout_sec: float = 3600.0
     default_reserve_sec: float = 0.0  # 默认任务结束不长占槽位，需追问时显式传 reserve_sec
@@ -167,7 +167,7 @@ class GuardrailConfig:
             max_tasks_per_hour=_int("GEMINI_AGENT_MAX_PER_HOUR", 20, 1, 1000),
             max_tasks_per_day=_int("GEMINI_AGENT_MAX_PER_DAY", 80, 1, 5000),
             circuit_breaker_failure_streak=_int("GEMINI_AGENT_CIRCUIT_STREAK", 3, 1, 100),
-            slot_max_turns=_int("GEMINI_AGENT_SLOT_MAX_TURNS", 10, 1, 200),
+            slot_max_turns=_int("GEMINI_AGENT_SLOT_MAX_TURNS", 25, 1, 200),
             default_timeout_sec=_float("GEMINI_AGENT_DEFAULT_TIMEOUT_SEC", 900.0, 5.0, 7200.0),
             max_timeout_sec=_float("GEMINI_AGENT_MAX_TIMEOUT_SEC", 3600.0, 10.0, 14400.0),
             default_reserve_sec=_float("GEMINI_AGENT_DEFAULT_RESERVE_SEC", 0.0, 0.0, 3600.0),

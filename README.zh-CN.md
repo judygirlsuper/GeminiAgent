@@ -75,21 +75,31 @@ python3 -m gemini_agent.cli setup-agent --agent claude --uninstall --json
 
 写入后会为各宿主自动注入独立且稳定的 `GEMINI_AGENT_CALLER_ID`（如 `mcp_antigravity`、`mcp_claude`）。配置完成后，在对应宿主中重载 MCP 服务器（或重启会话）即可生效。
 
-### 4b. 作为 Magpie 插件安装（支持 Discover / Library 双通道）
+### 4b. 作为 Magpie 插件安装（支持 Tools 市场 / Library 双通道）
 `GeminiAgent` 已同时适配 **Magpie `tools` 插件规范**（`package.json` + `index.mjs`，零第三方 JS 依赖）与 **标准 Claude / Magpie Library 插件规范**（`.claude-plugin/plugin.json` + `.mcp.json` + `skills/` + `agents/`）：
 
 ```bash
-# 方式 A：作为 Magpie Tools 插件安装（通过 /mcp/magpie/tools 自动提供给所有已接入 Agent）
+# 方式 A：作为 Magpie Tools 插件安装（通过 /mcp/magpie/tools 提供工具）
 magpie plugin add github:judygirlsuper/GeminiAgent
-# 若已上架 npm / magpie-community Discover 市场后，也可直接安装：
-# magpie plugin add gemini-app-subagent
+# 若已上架 magpie-community Discover 市场后，也可直接安装：
+# magpie plugin add @magpie-community/tools-gemini-agent
 
-# 方式 B：导入到 Magpie Library（一次性打包同步 MCP + 编排 Skill + 隔离 Subagent）
+# 接入 Claude Code（一次性将 Magpie 工具端点加入用户级 HTTP MCP）：
+claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
+
+# 推荐开启按需自动建槽（否则首次新项目需手动跑 CLI prepare-pool）：
+magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true}'
+
+# 方式 B：导入到 Magpie Library（完整保留 stdio MCP + 编排 Skill + gemini-worker 子代理）
 magpie library plugin import judygirlsuper/GeminiAgent
 # 或先只导入库、再按项目目录按需开启：
 magpie library plugin import judygirlsuper/GeminiAgent agents=none
 magpie library project plugin on . gemini-agent
 ```
+
+> **方式 A 与方式 B 核心区别（Claude Code 用户必看）**：
+> - **方式 A（`tools` 插件）**：精简轻量，只暴露 8 个异步工具，**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
+> - **方式 B（Library 插件）**：完整包含 stdio MCP + Skill + `gemini-worker`（含同步 `dispatch` / `followup`），日常生产力最全。
 
 在 Magpie 桌面端界面中，也可以进入 **Library › Claude plugins**，直接粘贴 `judygirlsuper/GeminiAgent`（或完整 GitHub 仓库地址）一键安装并在线拉取更新。
 

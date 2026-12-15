@@ -1,11 +1,60 @@
 import Cocoa
 import ApplicationServices
+import Darwin
 import Foundation
 
 // MARK: - CLI Argument Parsing Helpers
 
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 let tStart = CFAbsoluteTimeGetCurrent()
+
+func detectResponsibleHostApp() -> String {
+    var curPid = getppid()
+    var outermostApp = ""
+    var fallbackProc = ""
+    for _ in 0..<14 {
+        if curPid <= 1 { break }
+        var matchedApp = ""
+        if let app = NSRunningApplication(processIdentifier: curPid),
+           let url = app.bundleURL, url.pathExtension == "app" {
+            matchedApp = url.lastPathComponent
+        }
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(curPid, &pathBuf, UInt32(pathBuf.count))
+        if len > 0 {
+            let p = String(cString: pathBuf)
+            if matchedApp.isEmpty, let r = p.range(of: ".app/") {
+                let appPath = String(p[..<r.lowerBound]) + ".app"
+                matchedApp = URL(fileURLWithPath: appPath).lastPathComponent
+            }
+            if fallbackProc.isEmpty {
+                fallbackProc = URL(fileURLWithPath: p).lastPathComponent
+            }
+        }
+        if !matchedApp.isEmpty && !matchedApp.lowercased().hasPrefix("python") {
+            // 沿进程树向上持续取最外层 .app（跳过 Python.framework/Resources/Python.app），精准命中最外层宿主如 Magpie.app
+            outermostApp = matchedApp
+        } else if !matchedApp.isEmpty && outermostApp.isEmpty {
+            outermostApp = matchedApp
+        }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, curPid]
+        var kp = kinfo_proc()
+        var kpSize = MemoryLayout<kinfo_proc>.size
+        if sysctl(&mib, 4, &kp, &kpSize, nil, 0) != 0 || kpSize == 0 {
+            break
+        }
+        let nextPid = kp.kp_eproc.e_ppid
+        if nextPid == curPid || nextPid <= 1 { break }
+        curPid = nextPid
+    }
+    if !outermostApp.isEmpty { return outermostApp }
+    return fallbackProc.isEmpty ? "Host App (e.g. Magpie.app / Terminal)" : fallbackProc
+}
+
+func missingAccessibilityMessage(hostApp: String) -> String {
+    let helperPath = CommandLine.arguments.first ?? "gemini-agent-ax"
+    return "缺少 macOS 辅助功能权限：请在「系统设置 -> 隐私与安全性 -> 辅助功能」中授权 \(hostApp)（若已授权仍失败请同时勾选 \(helperPath) 或切换后重启应用）。快速打开设置：open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
+}
 
 func elapsedMs() -> Double {
     return ((CFAbsoluteTimeGetCurrent() - tStart) * 10000.0).rounded() / 10.0
@@ -244,6 +293,9 @@ func dispatchCommand() -> JSONResult {
         if sidebarDescMatchesTitle("[GA] demo extra", expectedTitle: "[GA] demo") {
             failures.append("sidebar_title_reject_space_suffix")
         }
+        if detectResponsibleHostApp().isEmpty {
+            failures.append("host_app_detect_empty")
+        }
 
         let passed = failures.isEmpty
         return JSONResult(
@@ -351,11 +403,13 @@ func dispatchCommand() -> JSONResult {
             }
         }
         if !trusted {
+            let hostApp = detectResponsibleHostApp()
             return JSONResult(
                 ok: false,
                 code: HelperExitCode.missingAccessibility.rawValue,
-                error: "缺少 macOS 辅助功能权限（请授权宿主应用与 gemini-agent-ax）",
+                error: missingAccessibilityMessage(hostApp: hostApp),
                 trusted: false,
+                host_app: hostApp,
                 gemini_installed: installed,
                 gemini_running: running,
                 account_state: acct.state.rawValue,
@@ -364,6 +418,7 @@ func dispatchCommand() -> JSONResult {
                 elapsed_ms: elapsedMs()
             )
         }
+        let hostApp = detectResponsibleHostApp()
         let ok = installed && acct.state != .ambiguousOrMissing
         return JSONResult(
             ok: ok,
@@ -371,6 +426,7 @@ func dispatchCommand() -> JSONResult {
             message: ok ? "环境与辅助功能权限就绪" : (acct.error ?? "未安装 Gemini.app"),
             error: ok ? nil : (acct.error ?? "未安装 Gemini.app"),
             trusted: true,
+            host_app: hostApp,
             gemini_installed: installed,
             gemini_running: running,
             main_window_available: hasWindow,
@@ -383,11 +439,13 @@ func dispatchCommand() -> JSONResult {
     }
 
     if !trusted {
+        let hostApp = detectResponsibleHostApp()
         return JSONResult(
             ok: false,
             code: HelperExitCode.missingAccessibility.rawValue,
-            error: "缺少 macOS 辅助功能权限",
+            error: missingAccessibilityMessage(hostApp: hostApp),
             trusted: false,
+            host_app: hostApp,
             submission_state: cmd == "send" ? SubmissionOutcomeState.preSendFailed.rawValue : nil,
             elapsed_ms: elapsedMs()
         )

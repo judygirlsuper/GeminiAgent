@@ -79,17 +79,27 @@ Each host receives a stable `GEMINI_AGENT_CALLER_ID` (such as `mcp_antigravity` 
 `GeminiAgent` ships both a **Magpie `tools` plugin** (`package.json` + `index.mjs`, zero npm runtime dependencies) and a **standard Claude / Magpie Library Plugin** (`.claude-plugin/plugin.json` + `.mcp.json` + `skills/` + `agents/`):
 
 ```bash
-# Option A: Install as a Magpie Tools plugin (exposes tools to every Magpie-managed agent via /mcp/magpie/tools)
+# Option A: Install as a Magpie Tools plugin (serves tools via /mcp/magpie/tools)
 magpie plugin add github:judygirlsuper/GeminiAgent
-# Or once published / listed in magpie-community Discover:
-# magpie plugin add gemini-app-subagent
+# Or once listed in magpie-community Discover:
+# magpie plugin add @magpie-community/tools-gemini-agent
 
-# Option B: Import into Magpie Library (distributes MCP server + Skill + Subagent together)
+# Wire Magpie's /mcp/magpie/tools endpoint into Claude Code (one-time)
+claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
+
+# Recommended: allow one-click slot initialization (`allowPreparePool: true`)
+magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true}'
+
+# Option B: Import into Magpie Library (distributes stdio MCP + Skill + gemini-worker Subagent together)
 magpie library plugin import judygirlsuper/GeminiAgent
 # Or import into Library without enabling globally, then enable per project:
 magpie library plugin import judygirlsuper/GeminiAgent agents=none
 magpie library project plugin on . gemini-agent
 ```
+
+> **Option A vs Option B (important for Claude Code users)**:
+> - **Option A (`tools` plugin)** exposes the 8 async tools (`submit`, `submit_followup`, `get_task`, `get_result`, `cancel`, `capabilities`, `status`, and opt-in `prepare_pool`) to any HTTP MCP client; it **does not** install the `gemini-app-subagent` skill or `gemini-worker` subagent, and requires granting macOS Accessibility permission to **`Magpie.app`** (`System Settings -> Privacy & Security -> Accessibility`).
+> - **Option B (`Library` plugin)** gives Claude Code the full stdio MCP + `gemini-app-subagent` skill + `gemini-worker` subagent (including synchronous `dispatch` / `followup`).
 
 In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygirlsuper/GeminiAgent` (or `https://github.com/judygirlsuper/GeminiAgent`) to install and check updates with one click.
 

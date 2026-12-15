@@ -383,6 +383,47 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PYTHONPATH=", PREPARE_POOL_DISABLED_MSG)
         self.assertIn("python3 -m gemini_agent.cli", PREPARE_POOL_DISABLED_MSG)
 
+        # 1.5) Daemon 未运行时 submit 若在预检阶段失败（如缺少辅助功能权限 / no_slots），绝不能拉起常驻守护进程，也不得入队虚假 queued 任务
+        untrusted_ax = FakeAXClient(str(self.mount))
+        untrusted_ax.check = lambda: (  # type: ignore[method-assign]
+            int(ExitCode.MISSING_ACCESSIBILITY),
+            {"ok": False, "code": int(ExitCode.MISSING_ACCESSIBILITY), "trusted": False, "host_app": "Magpie.app", "error": "缺少 macOS 辅助功能权限"},
+        )
+        with mock.patch("gemini_agent.ax_client.AXClient", return_value=untrusted_ax):
+            sub_untrusted = await mcp._call_tool("submit", {"dir": str(self.proj), "brief_text": "check"})
+            self.assertTrue(sub_untrusted["isError"])
+            body_u = json.loads(sub_untrusted["content"][0]["text"])
+            self.assertEqual(body_u["code"], int(ExitCode.MISSING_ACCESSIBILITY))
+            self.assertEqual(body_u["host_app"], "Magpie.app")
+            self.assertFalse(fresh_cfg.socket_path.exists(), "failed submit preflight must not spawn daemon")
+
+        with mock.patch("gemini_agent.ax_client.AXClient", return_value=fake_ax):
+            sub_noslot = await mcp._call_tool("submit", {"dir": str(no_slot_proj), "brief_text": "check"})
+            self.assertTrue(sub_noslot["isError"])
+            body_ns = json.loads(sub_noslot["content"][0]["text"])
+            self.assertEqual(body_ns["code"], int(ExitCode.UNMOUNTED_OR_NO_SLOT))
+            self.assertEqual(body_ns["slot_status"], "no_slots")
+            self.assertFalse(fresh_cfg.socket_path.exists(), "no_slots preflight must not spawn daemon")
+
+        # 1.6) status(all=false) 无活动任务时附带 recent_terminal_tasks
+        with ro_store._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, attempt_id, caller_id, account_alias, canonical_mount, canonical_project,
+                    conv_id, state, exit_code, error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("task_recent_fail_1", "att_1", "mcp_probe", "user1", str(self.mount), str(self.proj), "c1", TaskState.FAILED.value, 10, "fast_fail", 9999999999.0),
+            )
+        st_recent = await mcp._call_tool("status", {"all": False})
+        self.assertFalse(st_recent["isError"])
+        body_sr = json.loads(st_recent["content"][0]["text"])
+        self.assertEqual(body_sr["tasks"], [])
+        self.assertEqual(len(body_sr["recent_terminal_tasks"]), 1)
+        self.assertEqual(body_sr["recent_terminal_tasks"][0]["task_id"], "task_recent_fail_1")
+        self.assertEqual(body_sr["recent_terminal_tasks"][0]["exit_code"], 10)
+
         # 2) Daemon 启动后无活跃任务满 daemon_idle_timeout_sec 自动优雅退出并清理 socket
         idle_sched = TaskScheduler(fresh_cfg, ax_client=fake_ax)  # type: ignore[arg-type]
         idle_daemon = SupervisorDaemon(fresh_cfg, scheduler=idle_sched)

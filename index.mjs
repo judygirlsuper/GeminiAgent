@@ -25,7 +25,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
       submit: defineTool(
         ctx,
         "submit",
-        "Async dispatch: submit a new Task Mode job to macOS Gemini.app (strict-background, zero-popup) managed by the local supervisor daemon and return task_id immediately. Report task_id, conv_id, and isolation to the user right away; respect anti-abuse rate limits (no rapid-fire bursts). Use isolation='none' for read-only analysis (instruct no file edits) and isolation='worktree' for isolated Git edits (confirm with the user before setting allow_dirty_base=true on a dirty repo). Set reserve_minutes=10..15 only when multi-turn follow-ups are expected (0 otherwise). Never place API keys, passwords, private keys, or secrets in brief_text. Error handling: code=13 with slot_status='no_slots' means the folder is authorized and needs 1 initial slot (call prepare_pool once if enabled, else tell the user); code=13 without slot_status or code=20 means ask the user to authorize the folder in Gemini.app (never automate macOS permission dialogs); slot_status='all_busy' or code=18 means busy/quarantined—report and stop without force-retrying.",
+        "Async dispatch: submit a new Task Mode job to macOS Gemini.app (strict-background, zero-popup) managed by the local supervisor daemon and return task_id immediately. Report task_id, conv_id, and isolation to the user right away; respect anti-abuse rate limits (no rapid-fire bursts). Use isolation='none' for read-only analysis (instruct no file edits) and isolation='worktree' for isolated Git edits (confirm with the user before setting allow_dirty_base=true on a dirty repo). Set reserve_minutes=10..15 only when multi-turn follow-ups are expected (0 otherwise). Never place API keys, passwords, private keys, or secrets in brief_text. Error handling: code=10 means ask the user to grant macOS Accessibility permission to the host_app reported in the error (e.g. Magpie.app) in System Settings -> Privacy & Security -> Accessibility; code=13 with slot_status='no_slots' means the folder is authorized and needs 1 initial slot (call prepare_pool once if enabled, else tell the user); code=13 without slot_status or code=20 means ask the user to authorize the folder in Gemini.app (never automate macOS permission dialogs); slot_status='all_busy' or code=18 means busy/quarantined—report and stop without force-retrying.",
         {
           type: "object",
           properties: {
@@ -130,7 +130,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
       status: defineTool(
         ctx,
         "status",
-        "List active (and optionally terminal) GeminiAgent tasks owned by the current calling agent.",
+        "List active (and optionally terminal) GeminiAgent tasks owned by the current calling agent. When all=false and no active tasks exist, also returns recent_terminal_tasks so fast failures/completions remain visible; pass all=true or call get_task(task_id) for full history.",
         {
           type: "object",
           properties: {

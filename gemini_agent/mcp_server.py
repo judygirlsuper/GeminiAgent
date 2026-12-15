@@ -17,12 +17,13 @@ import math
 import os
 import sys
 import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 from gemini_agent import __version__
-from gemini_agent.config import AgentConfig
+from gemini_agent.config import AgentConfig, canonical_path, format_cli_command
 from gemini_agent.daemon import DaemonClient, MAX_IPC_LINE_BYTES, _strict_json_loads
-from gemini_agent.models import ExitCode
+from gemini_agent.models import ExitCode, SlotState
 
 SERVER_INFO = {"name": "gemini-agent", "version": __version__}
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -344,6 +345,104 @@ class AsyncMcpServer:
 
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
+    async def _preflight_submit_when_daemon_stopped(
+        self,
+        *,
+        project_dir: str,
+        brief_text: str,
+        conv_id: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """守护进程未运行时执行无副作用预检；若条件不满足则快速拒单且绝不拉起常驻守护进程。"""
+        if not brief_text or not brief_text.strip():
+            return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "brief_text 不能为空"}
+        cproj = canonical_path(project_dir)
+        if not Path(cproj).is_dir():
+            return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"项目目录不存在：{cproj}"}
+
+        from gemini_agent.ax_client import AXClient
+        from gemini_agent.store import StateStore
+
+        if self.config.db_path.is_file():
+            st = StateStore(self.config.db_path)
+            gd = st.check_guardrails(self.config.guardrails)
+            if not gd.allowed:
+                return {
+                    "ok": False,
+                    "code": int(gd.exit_code),
+                    "error": gd.reason,
+                    "retry_after_sec": gd.retry_after_sec,
+                    "guardrails": gd.snapshot,
+                }
+        else:
+            st = None
+
+        ax = AXClient(self.config)
+        rc_m, data_m = await asyncio.get_running_loop().run_in_executor(None, ax.resolve_mount, cproj)
+        if rc_m != 0 or not data_m.get("ok"):
+            return {
+                "ok": False,
+                "code": int(data_m.get("code") or rc_m or ExitCode.UNMOUNTED_OR_NO_SLOT),
+                "error": str(data_m.get("error") or "目标目录未授权或账号不明"),
+                "account_state": data_m.get("account_state"),
+            }
+        acct = str(data_m.get("active_user_alias") or "")
+        rc_c, data_c = await asyncio.get_running_loop().run_in_executor(None, ax.check)
+        if data_c.get("trusted") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.MISSING_ACCESSIBILITY),
+                "error": str(data_c.get("error") or "缺少 macOS 辅助功能权限"),
+                "host_app": data_c.get("host_app"),
+            }
+        if data_c.get("gemini_installed") is False or data_c.get("gemini_running") is False or data_c.get("main_window_available") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.APP_UNAVAILABLE),
+                "error": str(data_c.get("error") or "Gemini.app 未运行或主窗口不可用"),
+            }
+        if data_c.get("sidebar_visible") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
+                "error": "Gemini.app 侧边栏未展开，请在 Gemini.app 中保持左侧边栏可见",
+            }
+        if rc_c != 0 or not data_c.get("ok"):
+            return {
+                "ok": False,
+                "code": int(data_c.get("code") or rc_c or ExitCode.APP_UNAVAILABLE),
+                "error": str(data_c.get("error") or "Gemini.app 环境预检失败"),
+                "host_app": data_c.get("host_app"),
+            }
+
+        if not conv_id:
+            existing = st.list_slots(account_alias=acct, canonical_project=cproj) if st is not None else []
+            if not existing:
+                prep_cmd = format_cli_command("prepare-pool", "--project", cproj, "--count", "1", "--json")
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.UNMOUNTED_OR_NO_SLOT),
+                    "slot_status": "no_slots",
+                    "error": (
+                        f"项目 {cproj} 尚无专属后台槽位（strict-background 严禁自动弹窗建槽）。"
+                        f"如使用 Magpie 插件请先启用选项 allowPreparePool=true 后调用 prepare_pool，"
+                        f"或在终端运行：{prep_cmd}"
+                    ),
+                }
+            max_turns = self.config.guardrails.slot_max_turns
+            has_usable = any(s.state in {SlotState.AVAILABLE, SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING} and (s.state != SlotState.AVAILABLE or s.turns < max_turns) for s in existing)
+            if not has_usable:
+                pool_cmd = format_cli_command("pool-status", "--json")
+                return {
+                    "ok": False,
+                    "code": int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED),
+                    "slot_status": "all_retired_or_quarantined",
+                    "error": (
+                        f"项目 {cproj} 的槽位均已达到轮数上限(retired)或处于异常隔离态(quarantined)，"
+                        f"请先调用 capabilities 查看槽位概要，或在终端运行 {pool_cmd} 核查后显式补槽或解除隔离"
+                    ),
+                }
+        return None
+
     async def _call_tool(
         self,
         name: str,
@@ -360,6 +459,13 @@ class AsyncMcpServer:
             isolation = str(args.get("isolation") or "none")
             if isolation not in ("none", "worktree"):
                 raise ValueError("参数 `isolation` 仅支持 none 或 worktree")
+            if await self.client.ping(timeout_sec=1.0) is None:
+                preflight_err = await self._preflight_submit_when_daemon_stopped(
+                    project_dir=project_dir,
+                    brief_text=brief_text,
+                )
+                if preflight_err is not None:
+                    return _tool_result(preflight_err, is_error=True)
             resp = await self.client.call(
                 "submit",
                 {
@@ -381,6 +487,14 @@ class AsyncMcpServer:
             text = _require_str(args, "text")
             timeout_min = _optional_number(args, "timeout_minutes", 15.0, lo=0.1, hi=60.0)
             reserve_min = _optional_number(args, "reserve_minutes", 0.0, lo=0.0, hi=60.0)
+            if await self.client.ping(timeout_sec=1.0) is None:
+                preflight_err = await self._preflight_submit_when_daemon_stopped(
+                    project_dir=project_dir,
+                    brief_text=text,
+                    conv_id=conv_id,
+                )
+                if preflight_err is not None:
+                    return _tool_result(preflight_err, is_error=True)
             resp = await self.client.call(
                 "submit",
                 {
@@ -509,6 +623,25 @@ class AsyncMcpServer:
                         {"caller_id": self.caller_id, "include_terminal": show_all, "limit": 50},
                         auto_start=False,
                     )
+                    if not show_all and resp.get("ok") and not resp.get("tasks"):
+                        all_resp = await self.client.call(
+                            "list_tasks",
+                            {"caller_id": self.caller_id, "include_terminal": True, "limit": 3},
+                            auto_start=False,
+                        )
+                        recent = [t for t in (all_resp.get("tasks") or []) if t.get("state") not in ("queued", "dispatching", "running", "waiting_approval")]
+                        if recent:
+                            resp["recent_terminal_tasks"] = [
+                                {
+                                    "task_id": t.get("task_id"),
+                                    "conv_id": t.get("conv_id"),
+                                    "state": t.get("state"),
+                                    "exit_code": t.get("exit_code"),
+                                    "error": t.get("error"),
+                                }
+                                for t in recent[:3]
+                            ]
+                            resp["hint"] = "No active tasks; see recent_terminal_tasks or pass all=true / get_task(task_id)."
                 except Exception:
                     resp = None
             if resp is None:
@@ -525,6 +658,26 @@ class AsyncMcpServer:
                         limit=50,
                     )
                     resp = {"ok": True, "code": 0, "tasks": [t.to_dict() for t in tasks]}
+                    if not show_all and not tasks:
+                        hist = store.list_tasks(
+                            caller_id=self.caller_id,
+                            allow_all_callers=False,
+                            include_terminal=True,
+                            limit=3,
+                        )
+                        recent = [t for t in hist if t.state.is_terminal]
+                        if recent:
+                            resp["recent_terminal_tasks"] = [
+                                {
+                                    "task_id": t.task_id,
+                                    "conv_id": t.conv_id,
+                                    "state": t.state.value,
+                                    "exit_code": t.exit_code,
+                                    "error": t.error,
+                                }
+                                for t in recent[:3]
+                            ]
+                            resp["hint"] = "No active tasks; see recent_terminal_tasks or pass all=true / get_task(task_id)."
             return _tool_result(resp, is_error=not bool(resp.get("ok")))
 
         if name in ("dispatch", "followup"):

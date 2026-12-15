@@ -424,6 +424,47 @@ class TaskScheduler:
                 "error": "未能唯一确认激活账号或授权根目录",
             }
 
+        # 2.5. 快速运行态预检（入队前验证 TCC 辅助功能权限与 Gemini.app 窗口/侧栏状态，绝不把注定秒败的任务排入队列或错报 queued）
+        rc_chk, data_chk = await self._run_ax(self.ax.check)
+        if data_chk.get("trusted") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.MISSING_ACCESSIBILITY),
+                "error": str(data_chk.get("error") or "缺少 macOS 辅助功能权限"),
+                "host_app": data_chk.get("host_app"),
+            }
+        if data_chk.get("gemini_installed") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.APP_UNAVAILABLE),
+                "error": str(data_chk.get("error") or "未安装 /Applications/Gemini.app"),
+            }
+        if data_chk.get("gemini_running") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.APP_UNAVAILABLE),
+                "error": "Gemini.app 当前未运行，strict-background 模式禁止自动启动应用；请先打开 Gemini.app 并保持主窗口与侧边栏可见",
+            }
+        if data_chk.get("main_window_available") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.APP_UNAVAILABLE),
+                "error": "Gemini.app 主窗口不可用，请打开并保持 Gemini.app 主窗口可用（无需置于前台）",
+            }
+        if data_chk.get("sidebar_visible") is False:
+            return {
+                "ok": False,
+                "code": int(ExitCode.STRICT_BACKGROUND_BLOCKED),
+                "error": "Gemini.app 侧边栏处于折叠状态，strict-background 模式禁止自动展开，请先在 Gemini.app 中展开左侧边栏",
+            }
+        if rc_chk != 0 or not data_chk.get("ok"):
+            return {
+                "ok": False,
+                "code": int(data_chk.get("code") or rc_chk or ExitCode.APP_UNAVAILABLE),
+                "error": str(data_chk.get("error") or "Gemini.app 环境预检失败"),
+                "host_app": data_chk.get("host_app"),
+            }
+
         task_id = _new_id("task")
         attempt_id = _new_id("att")
         proj_policy = await self._run_io(self.policy_store.get_policy, cproj)
