@@ -65,7 +65,7 @@ bash scripts/build_native.sh
 # Preview changes without touching disk
 python3 -m gemini_agent.cli setup-agent --agent antigravity --dry-run --json
 
-# Register one or more hosts (choices: antigravity / claude / codex / cursor / all)
+# Register one or more hosts (choices: antigravity / claude / codex / cursor / grok / all)
 python3 -m gemini_agent.cli setup-agent --agent antigravity --json
 python3 -m gemini_agent.cli setup-agent --agent claude --json
 
@@ -110,11 +110,12 @@ In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygir
 
 ### 5. Pre-Create a Dedicated Background Slot (Once per Project)
 ```bash
-# Automatically renames the sidebar session to "[GA] <project>" (or "#2", "#3" for additional slots)
+# Automatically renames the sidebar session by host prefix: [GA-CC] (Claude Code), [GA-AGY] (Antigravity), [GA-CX] (Codex), [GA-GB] (Grok Build), or fallback [GA] <project> ("#2", "#3" for additional slots)
 python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json
 
-# Or specify an explicit custom sidebar display name
-python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --name "[GA] MyApp Audit" --json
+# Explicitly choose a host prefix (cc/agy/cx/gb) or custom sidebar display name
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --host cc --json
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --name "[GA-CC] MyApp Audit" --json
 ```
 > Because `strict-background` never opens `Gemini.app` menus during normal dispatch, each new project needs one initial `prepare-pool` run. The sidebar title is set once during this explicit setup window (and degrades gracefully without blocking slot creation if a future `Gemini.app` UI update changes the rename sheet).
 

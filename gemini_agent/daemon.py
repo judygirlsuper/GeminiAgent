@@ -335,6 +335,7 @@ class SupervisorDaemon:
                     project_dir=str(params.get("project_dir") or ""),
                     brief_text=str(params.get("brief_text") or ""),
                     caller_id=caller_id,
+                    client_name=str(params.get("client_name") or ""),
                     timeout_sec=params.get("timeout_sec"),
                     reserve_sec=params.get("reserve_sec"),
                     isolation=iso,
@@ -403,6 +404,9 @@ class SupervisorDaemon:
                     project_dir=str(params.get("project_dir") or ""),
                     count=int(params.get("count") or 1),
                     name=str(params.get("name") or ""),
+                    caller_id=caller_id,
+                    client_name=str(params.get("client_name") or ""),
+                    host_override=str(params.get("host") or ""),
                 )
 
             if method == "rename_slot":

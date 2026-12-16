@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import inspect
+import re
 import shutil
 import time
 import uuid
@@ -277,15 +278,49 @@ def sanitize_slot_name(raw: str) -> str:
     return collapsed[:64].strip()
 
 
-def format_default_slot_name(project_dir: str, index: int = 1, custom_base: str = "") -> str:
+def _match_host_prefix_token(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if s in {"ga", "default", "generic"}:
+        return "[GA]"
+    tokens = {t for t in re.split(r"[^a-z0-9]+", s) if t}
+    if s in {"cc", "claude", "claude-code", "claude_code", "claudecode", "mcp_claude", "magpie_claude"} or "claude" in s or "cc" in tokens:
+        return "[GA-CC]"
+    if s in {"agy", "antigravity", "mcp_antigravity", "magpie_antigravity"} or "antigravity" in s or "agy" in tokens:
+        return "[GA-AGY]"
+    if s in {"cx", "codex", "mcp_codex", "magpie_codex"} or "codex" in s or "cx" in tokens:
+        return "[GA-CX]"
+    if s in {"gb", "grok", "grok-build", "grok_build", "grokbuild", "mcp_grok", "magpie_grok"} or "grok" in s or "gb" in tokens:
+        return "[GA-GB]"
+    return ""
+
+
+def resolve_slot_prefix(caller_id: str = "", client_name: str = "", host_override: str = "") -> str:
+    """按宿主来源映射标准槽位前缀（优先级：host_override > caller_id > client_name > 兜底 [GA]）。"""
+    for candidate in (host_override, caller_id, client_name):
+        matched = _match_host_prefix_token(candidate)
+        if matched:
+            return matched
+    return "[GA]"
+
+
+def format_default_slot_name(
+    project_dir: str,
+    index: int = 1,
+    custom_base: str = "",
+    prefix: str = "[GA]",
+) -> str:
     """生成项目槽位的标准侧边栏会话名称：
-    - 未指定 custom_base 时默认使用 `[GA] <项目名>`，第 2 个起自动追加 ` #<index>`；
-    - 指定 custom_base 时第 1 个保持原样，批量建槽（index >= 2）自动追加 ` #<index>`。
+    - 未指定 custom_base 时默认使用 `<prefix> <项目名>`（如 `[GA-CC] <项目名>`），第 2 个起自动追加 ` #<index>`；
+    - 指定 custom_base 时第 1 个保持原样，批量建槽（index >= 2）自动追加 ` #<index>`；
+    - 严格保持 64 字符上限截断。
     """
     base = sanitize_slot_name(custom_base)
     if not base:
+        clean_prefix = sanitize_slot_name(prefix) or "[GA]"
         proj_name = Path(canonical_path(project_dir)).name or "project"
-        base = sanitize_slot_name(f"[GA] {proj_name}")
+        base = sanitize_slot_name(f"{clean_prefix} {proj_name}")
     if index <= 1:
         return base
     suffix = f" #{index}"
@@ -330,6 +365,7 @@ class TaskScheduler:
         self._bundles: dict[str, IpcBundle] = {}
         self._orphan_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._inflight_submits: set[asyncio.Task[Any]] = set()
+        self._last_stop_diag: dict[str, str] = {}
 
     def _get_ax_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -524,6 +560,7 @@ class TaskScheduler:
         project_dir: str,
         brief_text: str,
         caller_id: str,
+        client_name: str = "",
         timeout_sec: Optional[float] = None,
         reserve_sec: Optional[float] = None,
         isolation: IsolationMode = IsolationMode.NONE,
@@ -541,6 +578,7 @@ class TaskScheduler:
                 project_dir=project_dir,
                 brief_text=brief_text,
                 caller_id=caller_id,
+                client_name=client_name,
                 timeout_sec=timeout_sec,
                 reserve_sec=reserve_sec,
                 isolation=isolation,
@@ -560,6 +598,7 @@ class TaskScheduler:
         project_dir: str,
         brief_text: str,
         caller_id: str,
+        client_name: str = "",
         timeout_sec: Optional[float] = None,
         reserve_sec: Optional[float] = None,
         isolation: IsolationMode = IsolationMode.NONE,
@@ -628,6 +667,7 @@ class TaskScheduler:
         attempt_id = _new_id("att")
         proj_policy = await self._run_io(self.policy_store.get_policy, cproj)
 
+        preferred_prefix = resolve_slot_prefix(caller_id=caller_id, client_name=client_name)
         # 3. 单次 SQLite BEGIN IMMEDIATE 原子准入：护栏复核 + 租槽 + 建任务 + 预留冷却时间戳（彻底消除双并发竞态！）
         slot, record, gd, admit_status = self.store.atomic_admit_task(
             guardrails=self.config.guardrails,
@@ -643,6 +683,7 @@ class TaskScheduler:
             tool_approval_mode=proj_policy.mode,
             parent_task_id=parent_task_id,
             followup_conv_id=followup_conv_id,
+            preferred_prefix=preferred_prefix,
             metadata={
                 "is_followup": bool(followup_conv_id),
                 "auto_cleanup_worktree": bool(auto_cleanup_worktree),
@@ -1118,6 +1159,12 @@ class TaskScheduler:
             # 4. 监控主循环（文件安全交付 + 辅助日志唤醒 + 周期 AX 权威核验 + 实时白名单指纹校验）
             last_ax_check_mono = time.monotonic()
             conv_missing_streak = 0
+            reconnect_total_hits = 0
+            reconnect_network_stall_hits = 0
+            reconnect_suppressed_polls = 0
+            reconnect_streak_without_progress = 0
+            last_reconnect_event_mono = 0.0
+            last_stall_wake_mono = 0.0
             while True:
                 # 4a. 优先检查交付文件（以已验证 mount_root 为信任根，将 .gemini-agent-ipc 与任务目录全链纳入 dirfd O_NOFOLLOW + dev:ino！）
                 ipc_anchor = bundle.mount_root or bundle.ipc_root
@@ -1192,22 +1239,43 @@ class TaskScheduler:
                 # 4b. 检查取消标志（绝不在信号处理里抢锁，由主协程有序停会话）
                 if cancel_ev.is_set():
                     stop_ok = await self._stop_conversation_guarded(acct, cid, tid, epoch)
+                    stop_diag = self._last_stop_diag.pop(tid, "")
                     if not stop_ok:
-                        quarantine_reason = "cancel_stop_unverified"
+                        quarantine_reason = (
+                            "cancel_stop_button_absent_in_progress"
+                            if stop_diag == "stop_button_absent_in_progress"
+                            else "cancel_stop_unverified"
+                        )
                     final_state = TaskState.CANCELLED
                     final_code = ExitCode.CANCELLED
-                    final_error = "任务已取消" if stop_ok else "任务已取消，但未能确认会话停止，已隔离槽位"
+                    if stop_ok:
+                        final_error = "任务已取消"
+                    elif stop_diag == "stop_button_absent_in_progress":
+                        final_error = "任务已取消，但 Gemini.app 侧边栏持续 inProgress 且无停止按钮（疑似流断连/UI 假转圈），已隔离槽位"
+                    else:
+                        final_error = "任务已取消，但未能确认会话停止，已隔离槽位"
                     return
 
                 # 4c. 检查严格单调时钟总超时预算
                 now_mono = time.monotonic()
                 if now_mono >= deadline_mono:
                     stop_ok = await self._stop_conversation_guarded(acct, cid, tid, epoch)
+                    stop_diag = self._last_stop_diag.pop(tid, "")
                     if not stop_ok:
-                        quarantine_reason = "timeout_stop_unverified"
+                        quarantine_reason = (
+                            "timeout_stop_button_absent_in_progress"
+                            if stop_diag == "stop_button_absent_in_progress"
+                            else "timeout_stop_unverified"
+                        )
                     final_state = TaskState.TIMED_OUT
                     final_code = ExitCode.TIMEOUT
-                    final_error = f"等待任务交付超时（{task.timeout_sec:.0f}s）：{detail_msg}"
+                    if not stop_ok and stop_diag == "stop_button_absent_in_progress":
+                        final_error = (
+                            f"等待任务交付超时（{task.timeout_sec:.0f}s）：{detail_msg}；"
+                            "超时停机时侧边栏持续 inProgress 但无 stop_button（疑似流断连或 UI 转圈不同步），已隔离槽位"
+                        )
+                    else:
+                        final_error = f"等待任务交付超时（{task.timeout_sec:.0f}s）：{detail_msg}"
                     self.store.record_guardrail_outcome(
                         success=False,
                         failure_kind="timeout",
@@ -1215,11 +1283,57 @@ class TaskScheduler:
                     )
                     return
 
-                # 4d. 轻量辅助日志观测（仅做唤醒提示，绝不直接判终态）
+                # 4d. 轻量辅助日志观测（仅做唤醒提示，绝不直接判终态；对高频 stream_reconnect_hint 聚合节流并在持续无进展时唤醒 AX 复核）
                 sig = await self._run_io(self.log_observer.poll)
                 wake_ax = sig.wake_recheck
+                sig_metrics = sig.metrics or {}
+                if (
+                    int(sig_metrics.get("stream_active_frames") or 0) > 0
+                    or int(sig_metrics.get("client_tool_hits") or 0) > 0
+                    or int(sig_metrics.get("tree_completed_hits") or 0) > 0
+                ):
+                    reconnect_streak_without_progress = 0
                 if sig.hints:
-                    self.store.append_event(tid, "observer_hint", "diagnostic_log", {"hints": sig.hints})
+                    other_hints = [h for h in sig.hints if h != "stream_reconnect_hint"]
+                    if other_hints:
+                        self.store.append_event(tid, "observer_hint", "diagnostic_log", {"hints": other_hints})
+                    if "stream_reconnect_hint" in sig.hints:
+                        cur_reconn = max(1, int(sig_metrics.get("reconnect_hits") or 1))
+                        cur_stall = int(sig_metrics.get("network_stall_hits") or 0)
+                        reconnect_total_hits += cur_reconn
+                        reconnect_network_stall_hits += cur_stall
+                        reconnect_streak_without_progress += 1
+                        if last_reconnect_event_mono <= 0.0 or (now_mono - last_reconnect_event_mono) >= 30.0:
+                            self.store.append_event(
+                                tid,
+                                "observer_hint",
+                                "diagnostic_log",
+                                {
+                                    "hints": ["stream_reconnect_hint"],
+                                    "reconnect_hits": cur_reconn,
+                                    "total_reconnect_hits": reconnect_total_hits,
+                                    "network_stall_hits": reconnect_network_stall_hits,
+                                    "suppressed_polls": reconnect_suppressed_polls,
+                                    "streak_without_progress": reconnect_streak_without_progress,
+                                },
+                            )
+                            last_reconnect_event_mono = now_mono
+                            reconnect_suppressed_polls = 0
+                        else:
+                            reconnect_suppressed_polls += 1
+                        if reconnect_streak_without_progress >= 3 and (now_mono - last_stall_wake_mono) >= 30.0:
+                            last_stall_wake_mono = now_mono
+                            wake_ax = True
+                            self.store.append_event(
+                                tid,
+                                "stream_stall_suspected",
+                                "diagnostic_log",
+                                {
+                                    "total_reconnect_hits": reconnect_total_hits,
+                                    "network_stall_hits": reconnect_network_stall_hits,
+                                    "streak_without_progress": reconnect_streak_without_progress,
+                                },
+                            )
 
                 # 4e. 周期性或被日志唤醒时执行权威 AX 状态核验
                 if wake_ax or (now_mono - last_ax_check_mono) >= self.config.ax_fallback_poll_sec:
@@ -1613,6 +1727,7 @@ class TaskScheduler:
                 self._bundles.pop(tid, None)
                 self._cancel_events.pop(tid, None)
                 self._running_coros.pop(tid, None)
+                self._last_stop_diag.pop(tid, None)
 
     async def _verify_post_delivery_idle(
         self,
@@ -1726,29 +1841,81 @@ class TaskScheduler:
     async def _stop_conversation_guarded(self, acct: str, cid: str, tid: str, epoch: int) -> bool:
         if not self.store.verify_lease(acct, cid, tid, epoch):
             return False
+        self._last_stop_diag.pop(tid, None)
+        wait_s = min(15.0, max(2.0, self.config.stop_timeout_sec - 3.0))
         rc, data = await self._run_ax(
             self.ax.stop,
             cid,
             policy=RunPolicy.STRICT_BACKGROUND,
             expected_account=acct,
-            wait_sec=min(15.0, max(2.0, self.config.stop_timeout_sec - 3.0)),
+            wait_sec=wait_s,
         )
         ok = rc == 0 and bool(data.get("stopped"))
-        try:
-            self.store.append_event(
-                tid,
-                "stop_attempt",
-                "ax_helper",
-                {
-                    "rc": rc,
-                    "stopped": ok,
-                    "message": data.get("message"),
-                    "badge": data.get("badge"),
-                    "stop_button_state": data.get("stop_button_state"),
-                    "has_stop_button": data.get("has_stop_button"),
-                    "error": data.get("error"),
-                },
+        absent_in_progress = (not ok) and (
+            str(data.get("message") or "") == "stop_button_absent_while_in_progress"
+            or (
+                str(data.get("badge") or "") == ConversationBadge.IN_PROGRESS.value
+                and str(data.get("stop_button_state") or "") == "absent"
+                and data.get("has_stop_button") is False
             )
+        )
+        reprobe_cleared = False
+        if absent_in_progress and self.store.verify_lease(acct, cid, tid, epoch):
+            # 短暂沉降后执行一次严格只读复查：若瞬时 UI 转圈已退回空闲态，则再补一次 stop 两拍稳定确认避免误隔离
+            await asyncio.sleep(1.5)
+            if self.store.verify_lease(acct, cid, tid, epoch):
+                cs_params = inspect.signature(self.ax.conv_status).parameters
+                cs_kwargs: dict[str, Any] = {
+                    "policy": RunPolicy.STRICT_BACKGROUND,
+                    "expected_account": acct,
+                    "timeout_sec": min(self.config.helper_timeout_sec, 10.0),
+                }
+                if "verify_idle" in cs_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cs_params.values()):
+                    cs_kwargs["verify_idle"] = True
+                rc_re, data_re = await self._run_ax(self.ax.conv_status, cid, **cs_kwargs)
+                if (
+                    rc_re == 0
+                    and data_re.get("ok") is True
+                    and data_re.get("conv_found") is True
+                    and str(data_re.get("badge") or "") in (ConversationBadge.NONE.value, ConversationBadge.UNREAD.value)
+                    and str(data_re.get("stop_button_state") or "") == "absent"
+                    and data_re.get("has_stop_button") is False
+                    and not data_re.get("in_progress")
+                ):
+                    reprobe_cleared = True
+                    rc, data = await self._run_ax(
+                        self.ax.stop,
+                        cid,
+                        policy=RunPolicy.STRICT_BACKGROUND,
+                        expected_account=acct,
+                        wait_sec=min(5.0, wait_s),
+                    )
+                    ok = rc == 0 and bool(data.get("stopped"))
+                    absent_in_progress = (not ok) and (
+                        str(data.get("message") or "") == "stop_button_absent_while_in_progress"
+                        or (
+                            str(data.get("badge") or "") == ConversationBadge.IN_PROGRESS.value
+                            and str(data.get("stop_button_state") or "") == "absent"
+                            and data.get("has_stop_button") is False
+                        )
+                    )
+        if absent_in_progress:
+            self._last_stop_diag[tid] = "stop_button_absent_in_progress"
+        ev_payload: dict[str, Any] = {
+            "rc": rc,
+            "stopped": ok,
+            "message": data.get("message"),
+            "badge": data.get("badge"),
+            "stop_button_state": data.get("stop_button_state"),
+            "has_stop_button": data.get("has_stop_button"),
+            "error": data.get("error"),
+        }
+        if absent_in_progress:
+            ev_payload["diagnosis"] = "in_progress_without_stop_button"
+        if reprobe_cleared:
+            ev_payload["reprobe_cleared"] = True
+        try:
+            self.store.append_event(tid, "stop_attempt", "ax_helper", ev_payload)
         except Exception:
             pass
         return ok
@@ -2002,7 +2169,16 @@ class TaskScheduler:
                 }
         return out
 
-    async def prepare_pool(self, *, project_dir: str, count: int = 1, name: str = "") -> dict[str, Any]:
+    async def prepare_pool(
+        self,
+        *,
+        project_dir: str,
+        count: int = 1,
+        name: str = "",
+        caller_id: str = "",
+        client_name: str = "",
+        host_override: str = "",
+    ) -> dict[str, Any]:
         """显式维护操作：为指定项目预建专属槽位并命名（仅在 explicit-setup 下执行）。"""
         cproj = canonical_path(project_dir)
         if not Path(cproj).is_dir():
@@ -2024,7 +2200,8 @@ class TaskScheduler:
             if s.state != SlotState.RETIRED
         ]
         used_names = {s.display_name for s in existing_slots if s.display_name}
-        next_seq = len(existing_slots) + 1
+        slot_prefix = resolve_slot_prefix(caller_id=caller_id, client_name=client_name, host_override=host_override)
+        next_seq = 1
         custom_base = sanitize_slot_name(name)
 
         prep_params = inspect.signature(self.ax.prepare_slot).parameters
@@ -2036,10 +2213,10 @@ class TaskScheduler:
             if custom_base:
                 target_name = format_default_slot_name(cproj, index=(i + 1 if n > 1 else 1), custom_base=custom_base)
             else:
-                target_name = format_default_slot_name(cproj, index=next_seq)
+                target_name = format_default_slot_name(cproj, index=next_seq, prefix=slot_prefix)
                 while target_name in used_names:
                     next_seq += 1
-                    target_name = format_default_slot_name(cproj, index=next_seq)
+                    target_name = format_default_slot_name(cproj, index=next_seq, prefix=slot_prefix)
                 next_seq += 1
             used_names.add(target_name)
 
@@ -2051,22 +2228,51 @@ class TaskScheduler:
             raw_cands = data_p.get("candidate_conv_ids")
             cand_ids = [str(x) for x in raw_cands if str(x)] if isinstance(raw_cands, list) else []
             if rc_p != 0 or not data_p.get("ok") or not cid:
-                # 将全部可能已创建或有歧义的候选 conv_id 逐一登记为 quarantined，彻底杜绝未隔离孤儿会话！
-                to_quarantine = sorted(set(([cid] if cid else []) + cand_ids))
                 quarantined_ids: list[str] = []
-                for qcid in to_quarantine:
-                    try:
-                        self.store.register_slot(
-                            account_alias=acct,
-                            conv_id=qcid,
-                            canonical_mount=cmount,
-                            canonical_project=cproj,
-                            state=SlotState.QUARANTINED,
-                        )
-                        quarantined_ids.append(qcid)
-                    except Exception:
-                        pass
-                return {
+                skipped_cross_project: list[str] = []
+                skipped_ambiguous: list[str] = []
+                if cid:
+                    existing = self.store.get_slot(acct, cid)
+                    if existing is not None and existing.canonical_project != cproj:
+                        skipped_cross_project.append(cid)
+                    else:
+                        try:
+                            self.store.register_slot(
+                                account_alias=acct,
+                                conv_id=cid,
+                                canonical_mount=cmount,
+                                canonical_project=cproj,
+                                state=SlotState.QUARANTINED,
+                            )
+                            quarantined_ids.append(cid)
+                        except Exception:
+                            pass
+                elif len(cand_ids) == 1:
+                    qcid = cand_ids[0]
+                    existing = self.store.get_slot(acct, qcid)
+                    if existing is not None and existing.canonical_project != cproj:
+                        skipped_cross_project.append(qcid)
+                    else:
+                        try:
+                            self.store.register_slot(
+                                account_alias=acct,
+                                conv_id=qcid,
+                                canonical_mount=cmount,
+                                canonical_project=cproj,
+                                state=SlotState.QUARANTINED,
+                            )
+                            quarantined_ids.append(qcid)
+                        except Exception:
+                            pass
+                elif len(cand_ids) > 1:
+                    # 多候选属于视口漂移或并发歧义：绝不盲目将未知历史会话写入 slots 表，也绝不覆写其他项目已有槽位
+                    for qcid in sorted(set(cand_ids)):
+                        existing = self.store.get_slot(acct, qcid)
+                        if existing is not None and existing.canonical_project != cproj:
+                            skipped_cross_project.append(qcid)
+                        else:
+                            skipped_ambiguous.append(qcid)
+                err_out: dict[str, Any] = {
                     "ok": False,
                     "code": int(data_p.get("code") or rc_p or ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED),
                     "error": str(data_p.get("error") or "建槽失败或未获得有效 conv_id"),
@@ -2074,6 +2280,11 @@ class TaskScheduler:
                     "quarantined_conv_ids": quarantined_ids,
                     "created": created,
                 }
+                if skipped_cross_project:
+                    err_out["skipped_cross_project_conv_ids"] = skipped_cross_project
+                if skipped_ambiguous:
+                    err_out["skipped_ambiguous_conv_ids"] = skipped_ambiguous
+                return err_out
 
             renamed_flag = data_p.get("renamed")
             rename_warning = str(data_p.get("rename_warning") or "")

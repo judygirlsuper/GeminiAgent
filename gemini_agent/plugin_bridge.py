@@ -278,6 +278,8 @@ async def execute_bridge_request(
         raise ValueError("Parameter `arguments` must be a JSON object.")
 
     caller_id = normalize_caller_id(req.get("caller_id"))
+    client_name = str(req.get("client_name") or "").strip()
+    req_host = str(req.get("host") or "").strip()
     cfg = config or AgentConfig.load()
     client = daemon_client or DaemonClient(cfg)
     allow_prepare_pool = (
@@ -408,10 +410,20 @@ async def execute_bridge_request(
         raw_name = args.get("name")
         if raw_name is not None and not isinstance(raw_name, str):
             raise ValueError("Parameter `name` must be a string.")
+        raw_host = args.get("host")
+        if raw_host is not None and not isinstance(raw_host, str):
+            raise ValueError("Parameter `host` must be a string.")
         prep_to = max(5.0, min(48.0, _remaining_budget()))
         resp = await client.call(
             "prepare_pool",
-            {"project_dir": project_dir, "count": count, "name": (raw_name or "").strip()},
+            {
+                "project_dir": project_dir,
+                "count": count,
+                "name": (raw_name or "").strip(),
+                "caller_id": caller_id,
+                "client_name": client_name,
+                "host": (raw_host or req_host).strip(),
+            },
             timeout_sec=prep_to,
         )
         return resp, not bool(resp.get("ok"))
@@ -425,7 +437,7 @@ async def execute_bridge_request(
             remaining_budget_sec=_remaining_budget(),
         )
 
-    server = AsyncMcpServer(cfg, daemon_client=client, caller_id=caller_id)
+    server = AsyncMcpServer(cfg, daemon_client=client, caller_id=caller_id, client_name=client_name)
     plugin_opts = {
         "allow_prepare_pool": allow_prepare_pool,
         "auto_prepare_slot": auto_prepare_slot,
@@ -506,7 +518,14 @@ async def execute_bridge_request(
                 return short_budget, True
             prep_resp = await client.call(
                 "prepare_pool",
-                {"project_dir": args["dir"], "count": 1, "name": ""},
+                {
+                    "project_dir": args["dir"],
+                    "count": 1,
+                    "name": "",
+                    "caller_id": caller_id,
+                    "client_name": client_name,
+                    "host": req_host,
+                },
                 timeout_sec=min(30.0, rem_for_prep - 5.0),
             )
             if not prep_resp.get("ok"):

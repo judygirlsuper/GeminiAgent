@@ -23,6 +23,27 @@ from gemini_agent.models import (
 
 MIN_SAFE_SQLITE_VERSION = (3, 37, 0)
 
+
+def _slot_affinity_rank(display_name: str, preferred_prefix: str) -> int:
+    """计算槽位与宿主前缀的亲和度排序键（越小越优先）：
+    - 0: 精确匹配 preferred_prefix（如 `[GA-CC] ...`）
+    - 1: 历史/通用 `[GA]` 槽位（`[GA] ...`、`[GA]` 或空标题）
+    - 2: 其他宿主的空闲槽位（兜底复用，绝不饿死）
+    """
+    pref = str(preferred_prefix or "").strip()
+    if not pref:
+        return 0
+    name = str(display_name or "").strip()
+    if pref == "[GA]":
+        if not name or name == "[GA]" or name.startswith("[GA] "):
+            return 0
+        return 1
+    if name == pref or name.startswith(f"{pref} "):
+        return 0
+    if not name or name == "[GA]" or name.startswith("[GA] "):
+        return 1
+    return 2
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
@@ -404,6 +425,7 @@ class StateStore:
         canonical_project: str,
         state: SlotState = SlotState.AVAILABLE,
         display_name: str = "",
+        allow_overwrite_project: bool = False,
         now: Optional[float] = None,
     ) -> SlotRecord:
         ts = time.time() if now is None else now
@@ -427,6 +449,11 @@ class StateStore:
                     (account_alias, conv_id, cmount, cproj, state.value, clean_display, ts, ts),
                 )
             else:
+                cur_proj = str(existing["canonical_project"] or "")
+                if cur_proj and cur_proj != cproj and not allow_overwrite_project:
+                    raise ValueError(
+                        f"槽位 {conv_id} 已归属项目 {cur_proj}，拒绝跨项目覆盖为 {cproj}"
+                    )
                 cur_state = SlotState(existing["state"])
                 cur_active = str(existing["active_task_id"] or "")
                 if cur_state in {SlotState.LEASED, SlotState.QUARANTINED, SlotState.INITIALIZING} or cur_active:
@@ -551,9 +578,10 @@ class StateStore:
         task_id: str,
         caller_id: str,
         max_turns: int,
+        preferred_prefix: str = "",
         now: Optional[float] = None,
     ) -> tuple[Optional[SlotRecord], str]:
-        """原子租用同账号同项目的空闲槽位。
+        """原子租用同账号同项目的空闲槽位（支持宿主前缀优先亲和）。
 
         返回 (SlotRecord | None, status_code):
         - ("acquired", slot)
@@ -596,15 +624,27 @@ class StateStore:
             if not all_rows:
                 return None, "no_slots"
 
-            picked = None
+            avail_rows = []
             has_busy_or_reserved = False
             for r in all_rows:
                 st = SlotState(r["state"])
                 if st == SlotState.AVAILABLE and int(r["turns"]) < max_turns:
-                    picked = r
-                    break
-                if st in {SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING}:
+                    avail_rows.append(r)
+                elif st in {SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING}:
                     has_busy_or_reserved = True
+
+            picked = (
+                min(
+                    avail_rows,
+                    key=lambda r: (
+                        _slot_affinity_rank(str(r["display_name"] or ""), preferred_prefix),
+                        int(r["turns"]),
+                        float(r["updated_at"]),
+                    ),
+                )
+                if avail_rows
+                else None
+            )
 
             if picked is None:
                 return None, ("all_busy" if has_busy_or_reserved else "all_retired_or_quarantined")
@@ -717,6 +757,7 @@ class StateStore:
         tool_approval_mode: ToolApprovalMode,
         parent_task_id: str = "",
         followup_conv_id: str = "",
+        preferred_prefix: str = "",
         metadata: Optional[dict[str, Any]] = None,
         now: Optional[float] = None,
     ) -> tuple[Optional[SlotRecord], Optional[TaskRecord], GuardrailDecision, str]:
@@ -785,15 +826,26 @@ class StateStore:
                 ).fetchall()
                 if not all_rows:
                     return None, None, gd, "no_slots"
-                picked = None
+                avail_rows = []
                 has_busy = False
                 for r in all_rows:
                     st = SlotState(r["state"])
                     if st == SlotState.AVAILABLE and int(r["turns"]) < guardrails.slot_max_turns:
-                        picked = r
-                        break
-                    if st in {SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING}:
+                        avail_rows.append(r)
+                    elif st in {SlotState.LEASED, SlotState.RESERVED, SlotState.INITIALIZING}:
                         has_busy = True
+                picked = (
+                    min(
+                        avail_rows,
+                        key=lambda r: (
+                            _slot_affinity_rank(str(r["display_name"] or ""), preferred_prefix),
+                            int(r["turns"]),
+                            float(r["updated_at"]),
+                        ),
+                    )
+                    if avail_rows
+                    else None
+                )
                 if picked is None:
                     return None, None, gd, ("all_busy" if has_busy else "all_retired_or_quarantined")
 

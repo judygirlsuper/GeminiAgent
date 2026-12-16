@@ -65,7 +65,7 @@ bash scripts/build_native.sh
 # 先预览变更（不写磁盘）
 python3 -m gemini_agent.cli setup-agent --agent antigravity --dry-run --json
 
-# 按需接入单个或多个宿主（可选值：antigravity / claude / codex / cursor / all）
+# 按需接入单个或多个宿主（可选值：antigravity / claude / codex / cursor / grok / all）
 python3 -m gemini_agent.cli setup-agent --agent antigravity --json
 python3 -m gemini_agent.cli setup-agent --agent claude --json
 
@@ -110,11 +110,12 @@ magpie library project plugin on . gemini-agent
 
 ### 5. 为项目预建后台专属槽位（每个项目首次执行一次）
 ```bash
-# 默认自动将侧边栏会话命名为 "[GA] <项目名>"（同项目多槽自动追加 #2、#3）
+# 默认按宿主来源自动命名侧边栏会话：[GA-CC]（Claude Code）、[GA-AGY]（Antigravity）、[GA-CX]（Codex）、[GA-GB]（Grok Build），未知宿主兜底 [GA] <项目名>（同前缀多槽自动追加 #2、#3）
 python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --json
 
-# 也可在建槽时显式指定自定义名称
-python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --name "[GA] MyApp Audit" --json
+# 也可通过 --host（cc/agy/cx/gb）或 --name 显式指定前缀/自定义名称
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --host cc --json
+python3 -m gemini_agent.cli prepare-pool --project ~/Projects/my-app --count 1 --name "[GA-CC] MyApp Audit" --json
 ```
 > 正常后台派发（`strict-background`）绝不会弹出 `Gemini.app` 菜单；因此必须先对目标项目执行一次 `prepare-pool` 建立专属槽位。建槽完成后会在同一次显式维护窗口中精确重命名侧边栏会话（若未来 `Gemini.app` UI 改版导致重命名失败会自动降级，不阻断建槽）。
 

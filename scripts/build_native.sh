@@ -26,6 +26,7 @@ swiftc -O \
   -module-cache-path "$MOD_CACHE" \
   -framework Cocoa \
   -framework ApplicationServices \
+  -lsqlite3 \
   "$NATIVE_DIR/Models.swift" \
   "$NATIVE_DIR/AccountAndFolders.swift" \
   "$NATIVE_DIR/AXCore.swift" \

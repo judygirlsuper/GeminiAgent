@@ -19,6 +19,7 @@ _RE_TREE_COMPLETE_TRUE = re.compile(r"finishGenerateResponse.*isMessageTreeCompl
 _RE_TREE_COMPLETE_FALSE = re.compile(r"finishGenerateResponse.*treeComplete=false")
 _RE_CLIENT_TOOL = re.compile(r"DesktopToolServiceImpl\.swift.*handleSessionRequest")
 _RE_STREAM_RECONNECT = re.compile(r"openResume|openColdFallback|openResQueReconnect|Network stall watchdog")
+_RE_NETWORK_STALL = re.compile(r"Network stall watchdog")
 _RE_QUOTA_HINT = re.compile(r"Recorded client-observed Remy quota exhaustion|Auto-switched unavailable or over-quota model")
 _RE_CONSENT_HINT = re.compile(r"USER_CONSENT_REQUIRED|blocked_by_dialog")
 
@@ -113,6 +114,7 @@ class DiagnosticLogObserver:
         tree_completed_hits = 0
         client_tool_hits = 0
         reconnect_hits = 0
+        network_stall_hits = 0
         quota_hits = 0
         consent_hits = 0
 
@@ -125,6 +127,8 @@ class DiagnosticLogObserver:
                 client_tool_hits += 1
             if _RE_STREAM_RECONNECT.search(ln):
                 reconnect_hits += 1
+            if _RE_NETWORK_STALL.search(ln):
+                network_stall_hits += 1
             if _RE_QUOTA_HINT.search(ln):
                 quota_hits += 1
             if _RE_CONSENT_HINT.search(ln):
@@ -156,6 +160,7 @@ class DiagnosticLogObserver:
                 "tree_completed_hits": tree_completed_hits,
                 "client_tool_hits": client_tool_hits,
                 "reconnect_hits": reconnect_hits,
+                "network_stall_hits": network_stall_hits,
                 "quota_hits": quota_hits,
                 "consent_hits": consent_hits,
             },

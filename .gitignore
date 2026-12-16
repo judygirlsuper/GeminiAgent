@@ -11,3 +11,4 @@ bin/gemini-agent-ax.sha256
 .DS_Store
 *.tmp
 .gemini-agent-ipc/
+.gemini-agent-worktrees/

@@ -2,6 +2,7 @@ import Cocoa
 import ApplicationServices
 import Darwin
 import Foundation
+import SQLite3
 
 // MARK: - CLI Argument Parsing Helpers
 
@@ -113,6 +114,135 @@ func parsePolicy() -> RunPolicy {
         return p
     }
     return .strictBackground
+}
+
+// MARK: - Prepare-Slot Candidate Disambiguation & Read-Only ChatInfo2.store Timestamp Check
+
+func normalizeCoreDataTimestamp(_ raw: Double) -> Double {
+    if raw > 0.0 && raw < 1_200_000_000.0 {
+        return raw + 978_307_200.0
+    }
+    return raw
+}
+
+func readChatInfoCreatedTimesReadOnly(accountAlias: String) -> [String: Double]? {
+    let trimmed = accountAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("..") else { return nil }
+    let fm = FileManager.default
+    let cacheDir = fm.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini", isDirectory: true)
+        .appendingPathComponent(trimmed, isDirectory: true)
+    let storeUrl = cacheDir.appendingPathComponent("ChatInfo2.store")
+    guard fm.fileExists(atPath: storeUrl.path) else { return nil }
+
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("ga-chatinfo-ro-\(UUID().uuidString)", isDirectory: true)
+    do {
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    } catch {
+        return nil
+    }
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let dstStore = tmpDir.appendingPathComponent("ChatInfo2.store")
+    do {
+        try fm.copyItem(at: storeUrl, to: dstStore)
+    } catch {
+        return nil
+    }
+    for suffix in ["-wal", "-shm"] {
+        let srcSidecar = URL(fileURLWithPath: storeUrl.path + suffix)
+        if fm.fileExists(atPath: srcSidecar.path) {
+            let dstSidecar = URL(fileURLWithPath: dstStore.path + suffix)
+            try? fm.copyItem(at: srcSidecar, to: dstSidecar)
+        }
+    }
+
+    var db: OpaquePointer? = nil
+    guard sqlite3_open_v2(dstStore.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
+        if db != nil { sqlite3_close(db) }
+        return nil
+    }
+    defer { sqlite3_close(handle) }
+
+    let sql = """
+    SELECT c.ZROBINCONVERSATIONID, MIN(m.ZCREATEDTIME), c.ZLASTUPDATEDTIME
+    FROM ZCHATINFOSTOREDMODEL c
+    LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON c.ZCHATUUID = m.ZCHATUUID
+    WHERE c.ZROBINCONVERSATIONID IS NOT NULL AND c.ZROBINCONVERSATIONID != ''
+    GROUP BY c.ZROBINCONVERSATIONID
+    """
+    var stmt: OpaquePointer? = nil
+    guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let q = stmt else {
+        return nil
+    }
+    defer { sqlite3_finalize(q) }
+
+    var out: [String: Double] = [:]
+    while sqlite3_step(q) == SQLITE_ROW {
+        guard let cStr = sqlite3_column_text(q, 0) else { continue }
+        let cid = String(cString: cStr)
+        if cid.isEmpty { continue }
+        var ts: Double = 0.0
+        if sqlite3_column_type(q, 1) != SQLITE_NULL {
+            ts = sqlite3_column_double(q, 1)
+        }
+        if ts <= 0.0 && sqlite3_column_type(q, 2) != SQLITE_NULL {
+            ts = sqlite3_column_double(q, 2)
+        }
+        if ts > 0.0 {
+            out[cid] = normalizeCoreDataTimestamp(ts)
+        }
+    }
+    return out
+}
+
+func resolvePrepareSlotCandidate(
+    added: [(id: String, selected: Bool)],
+    createdTimes: [String: Double]?,
+    startedAtEpoch: Double,
+    graceSec: Double = 30.0
+) -> (newConvId: String, candidateIds: [String], ambiguous: Bool) {
+    if added.isEmpty {
+        return ("", [], false)
+    }
+    let cutoff = startedAtEpoch - graceSec
+    let pool: [(id: String, selected: Bool)]
+    if let times = createdTimes {
+        pool = added.filter { item in
+            if let created = times[item.id] {
+                return created >= cutoff
+            }
+            // 尚未刷入 ChatInfo2.store 的全新会话保留为候选
+            return true
+        }
+    } else {
+        pool = added
+    }
+    if pool.isEmpty {
+        // 全部新增可见项均被证实为早于建槽开始的历史会话（视口漂移），绝不写入 candidate_conv_ids
+        return ("", [], false)
+    }
+    if pool.count == 1 {
+        let only = pool[0]
+        return (only.selected ? only.id : "", [only.id], false)
+    }
+    let selectedInPool = pool.filter { $0.selected }
+    if selectedInPool.count == 1 {
+        let chosen = selectedInPool[0]
+        return (chosen.id, [chosen.id], false)
+    }
+    return ("", pool.map { $0.id }, true)
+}
+
+/// 纯函数：分类 stop 未确认时的精确诊断码，明确区分“侧边栏持续 inProgress 但正文始终无 stop_button（常见于流断连/UI 假转圈）”与普通超时或 AX 不确定。
+func classifyStopFailureMessage(sawUncertain: Bool, sawStopButton: Bool, lastBadge: ConversationBadge) -> String {
+    if sawUncertain {
+        return "stop_uncertain_state"
+    }
+    if !sawStopButton && lastBadge == .inProgress {
+        return "stop_button_absent_while_in_progress"
+    }
+    return "stop_timeout"
 }
 
 @main
@@ -320,6 +450,73 @@ func dispatchCommand() -> JSONResult {
         }
         if !sanitizeHostAppEnvHint("Python.app").isEmpty {
             failures.append("host_app_env_hint_skip_python")
+        }
+
+        // 8. prepare-slot 视口漂移候选消歧与历史会话时间过滤
+        if abs(normalizeCoreDataTimestamp(1000.0) - 978_308_200.0) > 0.01 {
+            failures.append("coredata_ts_normalize")
+        }
+        if abs(normalizeCoreDataTimestamp(1_750_000_000.0) - 1_750_000_000.0) > 0.01 {
+            failures.append("unix_ts_passthrough")
+        }
+        let t0 = 1_750_000_100.0
+        let resHistFiltered = resolvePrepareSlotCandidate(
+            added: [("hist_1", false), ("new_1", true), ("hist_2", false)],
+            createdTimes: ["hist_1": t0 - 3600.0, "hist_2": t0 - 120.0, "new_1": t0 + 1.0],
+            startedAtEpoch: t0
+        )
+        if resHistFiltered.newConvId != "new_1" || resHistFiltered.ambiguous || resHistFiltered.candidateIds != ["new_1"] {
+            failures.append("prepare_candidate_filter_historical")
+        }
+        let resSelectedDisambig = resolvePrepareSlotCandidate(
+            added: [("drift_a", false), ("new_sel", true), ("drift_b", false)],
+            createdTimes: nil,
+            startedAtEpoch: t0
+        )
+        if resSelectedDisambig.newConvId != "new_sel" || resSelectedDisambig.ambiguous {
+            failures.append("prepare_candidate_unique_selected")
+        }
+        let resAllHist = resolvePrepareSlotCandidate(
+            added: [("hist_a", false), ("hist_b", false)],
+            createdTimes: ["hist_a": t0 - 500.0, "hist_b": t0 - 200.0],
+            startedAtEpoch: t0
+        )
+        if !resAllHist.newConvId.isEmpty || !resAllHist.candidateIds.isEmpty || resAllHist.ambiguous {
+            failures.append("prepare_candidate_drop_all_historical")
+        }
+        let resTrueAmbig = resolvePrepareSlotCandidate(
+            added: [("fresh_a", false), ("fresh_b", false), ("hist_c", false)],
+            createdTimes: ["hist_c": t0 - 600.0],
+            startedAtEpoch: t0
+        )
+        if !resTrueAmbig.newConvId.isEmpty || !resTrueAmbig.ambiguous || resTrueAmbig.candidateIds != ["fresh_a", "fresh_b"] {
+            failures.append("prepare_candidate_true_ambiguous_excludes_hist")
+        }
+
+        // 9. stop_button 严格匹配与无停止按钮转圈诊断分类
+        if !isStopButtonMatch(identifier: "stop_button") {
+            failures.append("stop_btn_match_id")
+        }
+        if !isStopButtonMatch(identifier: "", description: "停止生成", title: "") {
+            failures.append("stop_btn_match_zh_desc")
+        }
+        if !isStopButtonMatch(identifier: "", description: "", title: "Stop generating") {
+            failures.append("stop_btn_match_en_title")
+        }
+        if isStopButtonMatch(identifier: "send_button", description: "停止生成", title: "") {
+            failures.append("stop_btn_reject_other_id")
+        }
+        if isStopButtonMatch(identifier: "", description: "Stop", title: "") {
+            failures.append("stop_btn_reject_bare_stop")
+        }
+        if classifyStopFailureMessage(sawUncertain: false, sawStopButton: false, lastBadge: .inProgress) != "stop_button_absent_while_in_progress" {
+            failures.append("stop_diag_absent_in_progress")
+        }
+        if classifyStopFailureMessage(sawUncertain: false, sawStopButton: true, lastBadge: .inProgress) != "stop_timeout" {
+            failures.append("stop_diag_timeout_when_btn_seen")
+        }
+        if classifyStopFailureMessage(sawUncertain: true, sawStopButton: false, lastBadge: .inProgress) != "stop_uncertain_state" {
+            failures.append("stop_diag_uncertain_priority")
         }
 
         let passed = failures.isEmpty
@@ -925,13 +1122,7 @@ func dispatchCommand() -> JSONResult {
             return JSONResult(ok: false, code: HelperExitCode.submissionUnknown.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "切入后会话未选中或处于 pendingSend/unknown，无法确认停止", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
         }
 
-        guard let stopStateNow = hasStopButtonStrict(mw) else {
-            return JSONResult(ok: false, code: HelperExitCode.submissionUnknown.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "无法可靠读取正文 stop_button 状态，拒绝假报停止", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
-        }
-        // 所有成功停止路径（包括初始已见无 stop_button 的场景）统一经过下方连续两拍稳定验证，绝不单拍捷径放行！
-        if stopStateNow == true,
-           let content = findContentContainer(mw),
-           let sbtn = axFind(content, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "stop_button" }) {
+        func pressStopButtonGuarded(_ sbtn: AXUIElement) -> JSONResult? {
             if !expectedAccount.isEmpty {
                 let acctStop = resolveAccountAndConnectedFolders()
                 if acctStop.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acctStop.alias) {
@@ -947,12 +1138,32 @@ func dispatchCommand() -> JSONResult {
             if perr != .success {
                 return JSONResult(ok: false, code: HelperExitCode.sendFailed.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "点击 stop_button 失败", ax_error_code: perr.rawValue, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
             }
+            return nil
         }
-        var lastBadge: ConversationBadge = .unknown
-        var lastHasStop: Bool? = nil
-        var lastSidebarDesc: String? = nil
+
+        var sawStopButton = false
+        var stopClicked = false
+        switch findStopButtonStrict(mw, maxDepth: 18) {
+        case .uncertain(_):
+            return JSONResult(ok: false, code: HelperExitCode.submissionUnknown.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "无法可靠读取正文 stop_button 状态，拒绝假报停止", conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        case .found(let sbtn):
+            sawStopButton = true
+            if let errRes = pressStopButtonGuarded(sbtn) {
+                return errRes
+            }
+            stopClicked = true
+        case .notFound:
+            break
+        }
+
+        // 所有成功停止路径（包括初始已见无 stop_button 的场景）统一经过下方连续两拍稳定验证，绝不单拍捷径放行；
+        // 若初始因重连/过渡态未见 stop_button 而等待期间重新出现，则在循环内立即补点一次！
+        var lastBadge: ConversationBadge = freshItem.badge
+        var lastHasStop: Bool? = sawStopButton
+        var lastSidebarDesc: String? = freshItem.desc
         var sawUncertain = false
         var stableStreak = 0
+        var pressAbortResult: JSONResult? = nil
         let stoppedOk = waitUntil(timeoutSec: max(1.0, waitSec), intervalMs: 200) {
             guard let wNow = getMainWindow(axApp),
                   let cur = findSidebarConversationById(wNow, convId: convId),
@@ -968,18 +1179,35 @@ func dispatchCommand() -> JSONResult {
                 sawUncertain = true
                 return true
             }
-            guard let hasStopNow = hasStopButtonStrict(wNow) else {
+            switch findStopButtonStrict(wNow, maxDepth: 18) {
+            case .uncertain(_):
                 lastHasStop = nil
                 sawUncertain = true
                 return true
+            case .found(let lateBtn):
+                lastHasStop = true
+                sawStopButton = true
+                stableStreak = 0
+                if !stopClicked {
+                    if let errRes = pressStopButtonGuarded(lateBtn) {
+                        pressAbortResult = errRes
+                        return true
+                    }
+                    stopClicked = true
+                }
+                return false
+            case .notFound:
+                lastHasStop = false
+                if isStableStoppedBadge(cur.badge) {
+                    stableStreak += 1
+                    return stableStreak >= 2
+                }
+                stableStreak = 0
+                return false
             }
-            lastHasStop = hasStopNow
-            if !hasStopNow && isStableStoppedBadge(cur.badge) {
-                stableStreak += 1
-                return stableStreak >= 2
-            }
-            stableStreak = 0
-            return false
+        }
+        if let errRes = pressAbortResult {
+            return errRes
         }
         if stoppedOk && !sawUncertain && stableStreak >= 2 && !expectedAccount.isEmpty {
             let acctEnd = resolveAccountAndConnectedFolders()
@@ -1000,12 +1228,20 @@ func dispatchCommand() -> JSONResult {
             if let hs = lastHasStop { return hs ? "present" : "absent" }
             return "uncertain"
         }()
+        let failMsg = classifyStopFailureMessage(sawUncertain: sawUncertain, sawStopButton: sawStopButton, lastBadge: lastBadge)
+        let errText: String? = {
+            if finalStopped { return nil }
+            if failMsg == "stop_button_absent_while_in_progress" {
+                return "侧边栏持续显示 inProgress 但正文始终无 stop_button（常见于流断连或 UI 转圈不同步），无法点击停止，交由上层隔离"
+            }
+            return "等待停止确认失败（最新徽标：\(lastBadge.rawValue)，stop_button=\(stopBtnStateOut)，uncertain=\(sawUncertain)），交由上层隔离"
+        }()
         return JSONResult(
             ok: finalStopped,
             code: finalStopped ? 0 : HelperExitCode.submissionUnknown.rawValue,
             policy: RunPolicy.strictBackground.rawValue,
-            message: finalStopped ? "stopped_confirmed" : (sawUncertain ? "stop_uncertain_state" : "stop_timeout"),
-            error: finalStopped ? nil : "等待停止确认失败（最新徽标：\(lastBadge.rawValue)，stop_button=\(stopBtnStateOut)，uncertain=\(sawUncertain)），交由上层隔离",
+            message: finalStopped ? "stopped_confirmed" : failMsg,
+            error: errText,
             conv_id: convId,
             conv_found: true,
             badge: lastBadge.rawValue,
@@ -1058,6 +1294,16 @@ func dispatchCommand() -> JSONResult {
             return JSONResult(ok: false, code: sbRes.code.rawValue, policy: policy.rawValue, error: sbRes.error, elapsed_ms: elapsedMs())
         }
 
+        // 记录侧边栏原始滚动位置并先复位至顶部，防止侧边栏位于中下部时新建对话回弹顶部引发历史会话视口漂移假阳性
+        let origSidebarScroll = readSidebarScrollPos(mw)
+        var sidebarScrolledToTop = false
+        if let origPos = origSidebarScroll, origPos > 0.01 {
+            if setSidebarScrollPos(mw, value: 0.0) {
+                sidebarScrolledToTop = true
+                usleep(kSidebarScrollSettleUs)
+            }
+        }
+        let prepareStartedAt = Date().timeIntervalSince1970
         let beforeIds = Set(listSidebarConversations(mw).map { $0.id })
         let snap = captureDesktopSnapshot(app: app, mw: mw)
         var restoreSteps: [String] = []
@@ -1068,7 +1314,13 @@ func dispatchCommand() -> JSONResult {
                 restored = true
             }
         }
-        defer { restoreOnce() }
+        defer {
+            restoreOnce()
+            if sidebarScrolledToTop, let origPos = origSidebarScroll, let wEnd = getMainWindow(axApp) {
+                _ = setSidebarScrollPos(wEnd, value: origPos)
+                usleep(kSidebarScrollRestoreUs)
+            }
+        }
 
         guard startNewTaskExplicit(axApp, mw) else {
             restoreOnce()
@@ -1096,23 +1348,36 @@ func dispatchCommand() -> JSONResult {
             return JSONResult(ok: false, code: sub.code.rawValue, policy: policy.rawValue, error: sub.error ?? "槽位初始化发送未确认", submission_state: sub.state.rawValue, desktop_restored: restored, restore_steps: restoreSteps, elapsed_ms: elapsedMs())
         }
 
-        // 严格唯一归属校验：仅接受恰好 1 个新增且当前处于选中态的新会话；若有多个新增，绝不任选，全部上报 candidate_conv_ids 供上层隔离！
+        // 严格唯一归属校验：优先结合当前选中态与只读 ChatInfo2.store 创建时间排除历史会话视口漂移，绝不把早于建槽开始的历史会话写入 candidate_conv_ids
         var newConvId = ""
         var candidateIds: [String] = []
         var ambiguousAdded = false
+        var cachedCreatedTimes: [String: Double]? = nil
+        var loadedCreatedTimes = false
         _ = waitUntil(timeoutSec: 6.0, intervalMs: 120) {
             guard let w2 = getMainWindow(axApp) else { return false }
-            let added = listSidebarConversations(w2).filter { !beforeIds.contains($0.id) }
-            if added.isEmpty { return false }
-            candidateIds = added.map { $0.id }
-            if added.count > 1 {
-                ambiguousAdded = true
+            let addedItems = listSidebarConversations(w2).filter { !beforeIds.contains($0.id) }
+            if addedItems.isEmpty { return false }
+            if addedItems.count > 1 && !loadedCreatedTimes {
+                loadedCreatedTimes = true
+                if let alias = acct.alias, !alias.isEmpty {
+                    cachedCreatedTimes = readChatInfoCreatedTimesReadOnly(accountAlias: alias)
+                }
+            }
+            let addedTuples = addedItems.map { (id: $0.id, selected: isElementOrRowSelected($0.element)) }
+            let resolved = resolvePrepareSlotCandidate(
+                added: addedTuples,
+                createdTimes: cachedCreatedTimes,
+                startedAtEpoch: prepareStartedAt
+            )
+            if !resolved.newConvId.isEmpty {
+                newConvId = resolved.newConvId
+                candidateIds = resolved.candidateIds
+                ambiguousAdded = false
                 return true
             }
-            if let only = added.first, isElementOrRowSelected(only.element) {
-                newConvId = only.id
-                return true
-            }
+            candidateIds = resolved.candidateIds
+            ambiguousAdded = resolved.ambiguous
             return false
         }
         guard !ambiguousAdded, !newConvId.isEmpty else {
@@ -1121,7 +1386,7 @@ func dispatchCommand() -> JSONResult {
                 code: HelperExitCode.slotUnhealthy.rawValue,
                 policy: policy.rawValue,
                 error: ambiguousAdded
-                    ? "初始化后侧边栏出现多个新会话 ID（\(candidateIds.count) 个），无法唯一归属，已上报全部候选 ID 供隔离"
+                    ? "初始化后侧边栏出现多个新会话 ID（\(candidateIds.count) 个），无法唯一归属，已上报候选新会话 ID"
                     : "初始化已发送但未在侧边栏识别到唯一选中的新 conv_id，拒绝登记槽位",
                 candidate_conv_ids: candidateIds.isEmpty ? nil : candidateIds,
                 submission_state: SubmissionOutcomeState.submissionUnknown.rawValue,

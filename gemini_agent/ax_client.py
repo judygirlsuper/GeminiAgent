@@ -312,6 +312,7 @@ class AXClient:
                             "Cocoa",
                             "-framework",
                             "ApplicationServices",
+                            "-lsqlite3",
                             *src_files,
                             "-o",
                             str(tmp_bin),

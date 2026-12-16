@@ -787,7 +787,7 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
         try:
             client = DaemonClient(cfg)
 
-            # #20: prepare_pool 歧义多候选 conv_id 必须全部登记为 quarantined
+            # #20: prepare_pool 歧义多候选 conv_id 不再盲目写入 quarantined，而是计入 skipped_ambiguous_conv_ids 避免误伤历史会话
             def _ambig_prepare(*, mount_dir: str, project_dir: str) -> tuple[int, dict[str, Any]]:
                 return int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED), {
                     "ok": False,
@@ -802,11 +802,16 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
             fake_ax.prepare_slot = _ambig_prepare  # type: ignore[method-assign]
             prep = await sched.prepare_pool(project_dir=str(self.proj), count=1)
             self.assertFalse(prep["ok"])
-            self.assertEqual(len(prep["quarantined_conv_ids"]), 2)
-            for qcid in prep["quarantined_conv_ids"]:
-                sl = sched.store.get_slot("user1", qcid)
-                assert sl is not None
-                self.assertEqual(sl.state, SlotState.QUARANTINED)
+            self.assertEqual(prep["quarantined_conv_ids"], [])
+            self.assertEqual(
+                prep["skipped_ambiguous_conv_ids"],
+                [
+                    "sidebar.conversation.c_cand111111111111",
+                    "sidebar.conversation.c_cand222222222222",
+                ],
+            )
+            for qcid in prep["skipped_ambiguous_conv_ids"]:
+                self.assertIsNone(sched.store.get_slot("user1", qcid))
 
             # #8: 白名单模式下 conv-status 必须携带精确 project_dir、expected_dev_ino 与 expected_account（用事件同步替代固定等待！）
             sched.policy_store.set_policy(str(self.proj), ToolApprovalMode.ALLOWLIST, ["read_file"])

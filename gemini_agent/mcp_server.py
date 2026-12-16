@@ -368,6 +368,7 @@ class AsyncMcpServer:
         *,
         daemon_client: Optional[DaemonClient] = None,
         caller_id: Optional[str] = None,
+        client_name: str = "",
     ):
         self.config = config
         self.client = daemon_client or DaemonClient(config)
@@ -375,6 +376,7 @@ class AsyncMcpServer:
         if raw_cid == "*":
             raw_cid = f"mcp_{uuid.uuid4().hex[:8]}"
         self.caller_id = raw_cid
+        self._client_name: str = str(client_name or "").strip()
         # Python 3.9 兼容：在运行中事件循环内惰性创建写锁
         self._write_lock: Optional[asyncio.Lock] = None
         self._write_lock_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -452,6 +454,11 @@ class AsyncMcpServer:
             client_ver = str(p.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
             chosen = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
             self._negotiated_protocol_version = chosen
+            client_info = p.get("clientInfo")
+            if isinstance(client_info, dict):
+                cname = str(client_info.get("name") or "").strip()
+                if cname:
+                    self._client_name = cname
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -692,6 +699,7 @@ class AsyncMcpServer:
                     "project_dir": project_dir,
                     "brief_text": brief_text,
                     "caller_id": self.caller_id,
+                    "client_name": self._client_name,
                     "timeout_sec": timeout_min * 60.0,
                     "reserve_sec": reserve_min * 60.0,
                     "isolation": isolation,
@@ -730,6 +738,7 @@ class AsyncMcpServer:
                     "brief_text": text,
                     "conv_id": conv_id,
                     "caller_id": self.caller_id,
+                    "client_name": self._client_name,
                     "timeout_sec": timeout_min * 60.0,
                     "reserve_sec": reserve_min * 60.0,
                 },
@@ -1005,6 +1014,7 @@ class AsyncMcpServer:
                         "brief_text": brief_text,
                         "conv_id": conv_id,
                         "caller_id": self.caller_id,
+                        "client_name": self._client_name,
                         "timeout_sec": timeout_min * 60.0,
                         "isolation": isolation,
                     },

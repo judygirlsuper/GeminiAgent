@@ -494,10 +494,44 @@ func findSendButton(in container: AXUIElement, maxDepth: Int = 16) -> AXUIElemen
     return axFind(container, maxDepth: maxDepth, pred: { axString($0, "AXIdentifier") == "send_button" })
 }
 
+/// 纯函数：判断给定 AXButton 属性是否匹配“停止生成”按钮（优先 AXIdentifier == "stop_button"，无标识符时仅匹配明确的停止生成文案，避免误点无关按钮）。
+func isStopButtonMatch(identifier: String, description: String = "", title: String = "") -> Bool {
+    let ident = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+    if ident == "stop_button" {
+        return true
+    }
+    if !ident.isEmpty {
+        return false
+    }
+    let exactStopLabels: Set<String> = [
+        "stop generating",
+        "stop response",
+        "停止生成",
+        "停止回答",
+        "停止响应",
+    ]
+    let d = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !d.isEmpty && exactStopLabels.contains(d) {
+        return true
+    }
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !t.isEmpty && exactStopLabels.contains(t) {
+        return true
+    }
+    return false
+}
+
 func hasStopButton(_ mw: AXUIElement) -> Bool {
     let root = findContentContainer(mw) ?? mw
-    let depth = (root === mw) ? 18 : 14
-    return axFind(root, maxDepth: depth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
+    let depth = (root === mw) ? 18 : 18
+    return axFind(root, maxDepth: depth, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        return isStopButtonMatch(
+            identifier: axString(el, "AXIdentifier"),
+            description: axString(el, kAXDescriptionAttribute),
+            title: axString(el, kAXTitleAttribute)
+        )
+    }) != nil
 }
 
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
@@ -523,16 +557,18 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
     return axFind(root, maxDepth: depth, pred: { isRemoveFolderButton($0) }) != nil
 }
 
-/// 严格三态探测 stop_button：任一层内容容器或深层子节点/属性读取遇 AXError 均返回 nil（不确定），绝不误判“无停止按钮”！
-func hasStopButtonStrict(_ mw: AXUIElement) -> Bool? {
+/// 严格三态定位 stop_button：任一层内容容器或深层子节点/属性读取遇 AXError 均返回 .uncertain，绝不误判“无停止按钮”！
+func findStopButtonStrict(_ mw: AXUIElement, maxDepth: Int = 18) -> AXStrictSearchResult {
     let content: AXUIElement
     switch findContentContainerStrict(mw) {
     case .found(let c):
         content = c
-    case .notFound, .uncertain(_):
-        return nil
+    case .notFound:
+        return .uncertain(.failure)
+    case .uncertain(let err):
+        return .uncertain(err)
     }
-    switch axFindStrictChecked(content, maxDepth: 14, pred: { el in
+    return axFindStrictChecked(content, maxDepth: maxDepth, pred: { el in
         // 仅对 AXButton 读取 AXIdentifier：macOS AppKit/SwiftUI 中 AXTextArea/AXGroup 对 AXIdentifier 常返回 kAXErrorFailure(-25200)
         switch axReadString(el, kAXRoleAttribute) {
         case .value(let role):
@@ -542,18 +578,51 @@ func hasStopButtonStrict(_ mw: AXUIElement) -> Bool? {
         case .failure(let rErr):
             return rErr == .attributeUnsupported ? .matched(false) : .uncertain(rErr)
         }
+        let identVal: String
         switch axReadString(el, "AXIdentifier") {
         case .value(let ident):
-            return .matched(ident == "stop_button")
-        case .missing:
-            return .matched(false)
-        case .failure(let err):
-            if err == .attributeUnsupported {
+            identVal = ident
+            if isStopButtonMatch(identifier: identVal) {
+                return .matched(true)
+            }
+            if !identVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return .matched(false)
             }
+        case .missing:
+            identVal = ""
+        case .failure(let err):
+            if err == .attributeUnsupported {
+                identVal = ""
+            } else {
+                return .uncertain(err)
+            }
+        }
+        // 无 AXIdentifier 时才检查明确的停止生成描述/标题（对不支持该属性的按钮安全忽略）
+        let descVal: String
+        switch axReadString(el, kAXDescriptionAttribute) {
+        case .value(let d):
+            descVal = d
+        case .missing, .failure(.attributeUnsupported):
+            descVal = ""
+        case .failure(let err):
             return .uncertain(err)
         }
-    }) {
+        let titleVal: String
+        switch axReadString(el, kAXTitleAttribute) {
+        case .value(let t):
+            titleVal = t
+        case .missing, .failure(.attributeUnsupported):
+            titleVal = ""
+        case .failure(let err):
+            return .uncertain(err)
+        }
+        return .matched(isStopButtonMatch(identifier: identVal, description: descVal, title: titleVal))
+    })
+}
+
+/// 严格三态探测 stop_button：任一层内容容器或深层子节点/属性读取遇 AXError 均返回 nil（不确定），绝不误判“无停止按钮”！
+func hasStopButtonStrict(_ mw: AXUIElement) -> Bool? {
+    switch findStopButtonStrict(mw, maxDepth: 18) {
     case .found(_):
         return true
     case .notFound:

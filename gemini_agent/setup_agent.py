@@ -1,4 +1,4 @@
-"""幂等、可预览、带备份与归属校验的宿主 Agent MCP 接入器（Antigravity / Codex / Claude Code / Cursor）。"""
+"""幂等、可预览、带备份与归属校验的宿主 Agent MCP 接入器（Antigravity / Codex / Claude Code / Cursor / Grok Build）。"""
 from __future__ import annotations
 
 import json
@@ -135,6 +135,7 @@ def configure_agents(
         "claude": ("json", home / ".claude.json"),
         "cursor": ("json", home / ".cursor" / "mcp.json"),
         "codex": ("toml", home / ".codex" / "config.toml"),
+        "grok": ("json", home / ".grok" / "mcp.json"),
     }
 
     selected = list(targets_map.keys()) if ("all" in agents) else agents
