@@ -538,3 +538,12 @@ class AXClient:
         if expected_account:
             args.extend(["--expected-account", expected_account])
         return self.invoke(args, timeout_sec=30.0)
+
+    def dismiss_modal(
+        self,
+        *,
+        policy: RunPolicy = RunPolicy.STRICT_BACKGROUND,
+        timeout_sec: float = 10.0,
+    ) -> tuple[int, dict[str, Any]]:
+        """安全兜底接口：检测并关闭 Gemini.app 中残留的 Rename this chat 或同类模态弹窗（仅 Cancel/AXCancel/Escape）。"""
+        return self.invoke(["dismiss-modal", "--policy", policy.value], timeout_sec=timeout_sec)

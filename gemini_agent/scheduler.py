@@ -293,6 +293,21 @@ def _match_host_prefix_token(raw: str) -> str:
         return "[GA-CX]"
     if s in {"gb", "grok", "grok-build", "grok_build", "grokbuild", "mcp_grok", "magpie_grok"} or "grok" in s or "gb" in tokens:
         return "[GA-GB]"
+    if (
+        s in {"kw", "kimi-work", "kimi_work", "kimiwork", "mcp_kw", "magpie_kw"}
+        or "kimi-work" in s
+        or "kimi_work" in s
+        or "kimiwork" in s
+        or ("kimi" in tokens and "work" in tokens)
+        or "kw" in tokens
+    ):
+        return "[GA-KW]"
+    if (
+        s in {"km", "kimi", "kimi-code", "kimi_code", "kimicode", "kimi-cli", "kimi_cli", "kimicli", "mcp_km", "mcp_kimi", "magpie_km", "magpie_kimi"}
+        or "kimi" in s
+        or "km" in tokens
+    ):
+        return "[GA-KM]"
     return ""
 
 
@@ -1070,6 +1085,47 @@ class TaskScheduler:
                     if rem2 < 1.0:
                         return True, int(ExitCode.TIMEOUT), {"timeout_before_send": True}
                     loop = asyncio.get_running_loop()
+                    # 发送前防御性残留弹窗检测与安全关闭（防止卡住的 Rename this chat 等模态框阻塞新任务）
+                    dismiss_fn = getattr(self.ax, "dismiss_modal", None)
+                    if callable(dismiss_fn):
+                        rc_dm, data_dm = await loop.run_in_executor(
+                            self._ax_executor,
+                            lambda: dismiss_fn(
+                                policy=RunPolicy.STRICT_BACKGROUND,
+                                timeout_sec=min(8.0, rem2),
+                            ),
+                        )
+                        if rc_dm != 0 or data_dm.get("ok") is False:
+                            self.store.append_event(
+                                tid,
+                                "stale_modal_blocked",
+                                "ax_helper",
+                                {
+                                    "rc": rc_dm,
+                                    "modal_kind": data_dm.get("modal_kind"),
+                                    "modal_diagnostic": data_dm.get("modal_diagnostic"),
+                                    "error": data_dm.get("error"),
+                                },
+                            )
+                            return True, int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED), {
+                                "stale_modal_blocked": True,
+                                "modal_kind": data_dm.get("modal_kind"),
+                                "modal_diagnostic": data_dm.get("modal_diagnostic"),
+                                "error": data_dm.get("error") or "发送前存在无法关闭的残留模态弹窗",
+                            }
+                        if data_dm.get("modal_dismissed"):
+                            self.store.append_event(
+                                tid,
+                                "stale_modal_dismissed",
+                                "ax_helper",
+                                {
+                                    "modal_kind": data_dm.get("modal_kind"),
+                                    "modal_diagnostic": data_dm.get("modal_diagnostic"),
+                                },
+                            )
+                    rem3 = deadline_mono - time.monotonic()
+                    if rem3 < 1.0:
+                        return True, int(ExitCode.TIMEOUT), {"timeout_before_send": True}
                     rc, data = await loop.run_in_executor(
                         self._ax_executor,
                         lambda: self.ax.send(
@@ -1079,9 +1135,20 @@ class TaskScheduler:
                             policy=RunPolicy.STRICT_BACKGROUND,
                             expected_account=acct,
                             skip_post_wait=False,
-                            timeout_sec=min(self.config.helper_timeout_sec, rem2),
+                            timeout_sec=min(self.config.helper_timeout_sec, rem3),
                         ),
                     )
+                    if data.get("modal_dismissed"):
+                        self.store.append_event(
+                            tid,
+                            "stale_modal_dismissed",
+                            "ax_helper",
+                            {
+                                "phase": "native_send_preflight",
+                                "modal_kind": data.get("modal_kind"),
+                                "modal_diagnostic": data.get("modal_diagnostic"),
+                            },
+                        )
                     return False, rc, data
 
             aborted_pre, rc_send, data_send = await _send_guarded()
@@ -1095,6 +1162,12 @@ class TaskScheduler:
                     final_state = TaskState.TIMED_OUT
                     final_code = ExitCode.TIMEOUT
                     final_error = "发送前已超过总超时预算（未发送）"
+                    return
+                if data_send.get("stale_modal_blocked"):
+                    quarantine_reason = "pre_send_modal_blocked"
+                    final_state = TaskState.FAILED
+                    final_code = ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED
+                    final_error = str(data_send.get("error") or "发送前存在无法关闭的残留模态弹窗（未发送）")
                     return
                 final_state = TaskState.FAILED
                 final_code = ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED
@@ -2308,6 +2381,10 @@ class TaskScheduler:
                 entry["renamed"] = bool(renamed_flag)
             if rename_warning:
                 entry["rename_warning"] = rename_warning
+            if data_p.get("modal_dismissed") is not None:
+                entry["modal_dismissed"] = bool(data_p.get("modal_dismissed"))
+            if data_p.get("modal_diagnostic"):
+                entry["modal_diagnostic"] = str(data_p.get("modal_diagnostic"))
             created.append(entry)
         return {"ok": True, "code": 0, "account_alias": acct, "mount_dir": cmount, "project_dir": cproj, "created": created}
 
@@ -2372,9 +2449,26 @@ class TaskScheduler:
                     expected_account=acct,
                 ),
             )
+            fallback_modal_dismissed = bool(data_r.get("modal_dismissed"))
+            fallback_modal_diag = str(data_r.get("modal_diagnostic") or "")
+            if (rc_r != 0 or not data_r.get("ok")) and not fallback_modal_dismissed:
+                dismiss_fn = getattr(self.ax, "dismiss_modal", None)
+                if callable(dismiss_fn):
+                    _rc_dm, data_dm = await loop.run_in_executor(
+                        self._ax_executor,
+                        lambda: dismiss_fn(
+                            policy=RunPolicy.STRICT_BACKGROUND,
+                            timeout_sec=8.0,
+                        ),
+                    )
+                    if data_dm.get("modal_dismissed"):
+                        fallback_modal_dismissed = True
+                    dm_diag = str(data_dm.get("modal_diagnostic") or "")
+                    if dm_diag:
+                        fallback_modal_diag = (f"{fallback_modal_diag}; {dm_diag}" if fallback_modal_diag else dm_diag)
 
         if rc_r != 0 or not data_r.get("ok"):
-            return {
+            err_res: dict[str, Any] = {
                 "ok": False,
                 "code": int(data_r.get("code") or rc_r or ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED),
                 "error": str(data_r.get("error") or data_r.get("rename_warning") or "重命名槽位失败"),
@@ -2382,7 +2476,11 @@ class TaskScheduler:
                 "conv_id": cid,
                 "renamed": False,
                 "sidebar_desc": data_r.get("sidebar_desc"),
+                "modal_dismissed": fallback_modal_dismissed,
             }
+            if fallback_modal_diag:
+                err_res["modal_diagnostic"] = fallback_modal_diag
+            return err_res
 
         final_name = sanitize_slot_name(str(data_r.get("display_name") or "")) or clean_name
         updated = self.store.update_slot_display_name(acct, cid, final_name)

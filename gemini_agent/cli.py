@@ -321,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prep.add_argument("--project", required=True, help="目标项目目录")
     sp_prep.add_argument("--count", type=int, default=1)
     sp_prep.add_argument("--name", default="", help="自定义侧边栏会话名称（留空则自动命名为 [GA-XX] <项目名> 或 [GA] <项目名>）")
-    sp_prep.add_argument("--host", default="", help="显式指定宿主前缀别名（cc/agy/cx/gb/claude/antigravity/codex/grok，留空时按 --caller-id / GEMINI_AGENT_CALLER_ID 自动推导）")
+    sp_prep.add_argument("--host", default="", help="显式指定宿主前缀别名（cc/agy/cx/gb/km/kw/claude/antigravity/codex/grok/kimi-code/kimi-work，留空时按 --caller-id / GEMINI_AGENT_CALLER_ID 自动推导）")
 
     sp_ren = sub.add_parser("rename-slot", parents=[common], help="显式维护命令：重命名指定槽位在 Gemini.app 侧边栏中的显示名称")
     sp_ren.add_argument("--conv-id", required=True, help="目标槽位会话 ID（如 sidebar.conversation.c_...）")
@@ -355,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     if _configure_agents is not None:
         sp_sa = sub.add_parser("setup-agent", parents=[common], help="幂等接入本机 AI 宿主 MCP（自动备份，支持预览与回滚）")
-        sp_sa.add_argument("--agent", action="append", required=True, choices=["all", "antigravity", "claude", "codex", "cursor", "grok"])
+        sp_sa.add_argument("--agent", action="append", required=True, choices=["all", "antigravity", "claude", "codex", "cursor", "grok", "km"])
         sp_sa.add_argument("--dry-run", action="store_true")
         sp_sa.add_argument("--uninstall", action="store_true")
 

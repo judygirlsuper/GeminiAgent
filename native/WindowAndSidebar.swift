@@ -723,25 +723,317 @@ func sidebarDescMatchesTitle(_ desc: String, expectedTitle: String) -> Bool {
     return false
 }
 
-/// 仅在 explicit-setup 维护策略下调用：通过侧边栏右键上下文菜单 + Rename AXSheet 精确重命名指定会话。
-/// 失败时务必点击 Cancel 关闭弹窗并安全返回，绝不留下残留对话框！
-func renameConversationExplicit(_ axApp: AXUIElement, convId: String, title: String) -> (ok: Bool, appliedTitle: String?, sidebarDesc: String?, warning: String?) {
+// MARK: - Modal Dialog Detection, Safe Dismissal & Robust Explicit Rename
+
+/// 纯函数：判断按钮是否为模态弹窗的取消/关闭按钮（仅执行安全非破坏性退出）。
+func isModalCancelButton(id: String, title: String, desc: String) -> Bool {
+    let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleanId == "tab_stop_Cancel" || cleanId == "tab_stop_取消" || cleanId.lowercased() == "tab_stop_cancel" {
+        return true
+    }
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let cancelLabels: Set<String> = ["cancel", "close", "dismiss", "取消", "关闭"]
+    return cancelLabels.contains(t) || cancelLabels.contains(d)
+}
+
+/// 纯函数：判断按钮是否为重命名模态弹窗的确认提交按钮（严格排斥删除/取消按钮）。
+func isModalConfirmButton(id: String, title: String, desc: String) -> Bool {
+    if isModalCancelButton(id: id, title: title, desc: desc) {
+        return false
+    }
+    let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleanId == "tab_stop_Confirm" || cleanId == "tab_stop_确认" || cleanId.lowercased() == "tab_stop_confirm" {
+        return true
+    }
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t.contains("delete") || d.contains("delete") || t.contains("remove") || d.contains("remove") ||
+       t.contains("删除") || d.contains("删除") || t.contains("移除") || d.contains("移除") {
+        return false
+    }
+    let allowed: Set<String> = ["confirm", "rename", "ok", "save", "确认", "确定", "重命名", "保存"]
+    return allowed.contains(t) || allowed.contains(d)
+}
+
+/// 纯函数：判断文本是否属于 Gemini.app 的 “Rename this chat / 重命名对话” 弹窗。
+func isRenameModalText(_ text: String) -> Bool {
+    let low = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if low.isEmpty { return false }
+    return low.contains("rename this chat") ||
+           low.contains("rename chat") ||
+           low.contains("rename conversation") ||
+           low.contains("rename") ||
+           low.contains("重命名此对话") ||
+           low.contains("重命名对话") ||
+           low.contains("重命名")
+}
+
+private func isCancelButtonElement(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+    return isModalCancelButton(
+        id: axString(el, "AXIdentifier"),
+        title: axString(el, kAXTitleAttribute),
+        desc: axString(el, kAXDescriptionAttribute)
+    )
+}
+
+private func isConfirmButtonElement(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+    return isModalConfirmButton(
+        id: axString(el, "AXIdentifier"),
+        title: axString(el, kAXTitleAttribute),
+        desc: axString(el, kAXDescriptionAttribute)
+    )
+}
+
+struct DetectedModalDialog {
+    var container: AXUIElement
+    var kind: String // "rename_chat" | "modal_sheet"
+    var title: String
+    var textField: AXUIElement?
+    var confirmBtn: AXUIElement?
+    var cancelBtn: AXUIElement?
+}
+
+struct ModalDismissResult {
+    var hadModal: Bool
+    var dismissed: Bool
+    var modalKind: String?
+    var method: String? // "cancel_button" | "ax_cancel" | "escape_key" | "already_gone"
+    var diagnostic: String?
+}
+
+/// 扫描 Gemini.app 主窗口（AXSheet / AXDialog / AXSheets 属性）及子模态窗口中残留的弹窗（如 Rename this chat）。
+func findModalDialogs(_ axApp: AXUIElement) -> [DetectedModalDialog] {
+    var rawContainers: [AXUIElement] = []
+
+    func appendUnique(_ el: AXUIElement) {
+        if !rawContainers.contains(where: { CFEqual($0, el) }) {
+            rawContainers.append(el)
+        }
+    }
+
+    let mw = getMainWindow(axApp)
+    if let mwNow = mw {
+        if let sheets = axAttr(mwNow, "AXSheets") as? [AnyObject] {
+            for sObj in sheets {
+                if let sEl = axAsElement(sObj) {
+                    appendUnique(sEl)
+                }
+            }
+        }
+        var foundInMain: [AXUIElement] = []
+        axFindAll(mwNow, maxDepth: 10, pred: { el in
+            let r = axString(el, kAXRoleAttribute)
+            let sub = axString(el, kAXSubroleAttribute)
+            return r == "AXSheet" || r == "AXDialog" || sub == "AXDialog" || sub == "AXSheet" || sub == "AXSystemDialog"
+        }, out: &foundInMain)
+        for el in foundInMain {
+            appendUnique(el)
+        }
+    }
+
+    // 兼容 SwiftUI .sheet/.alert 以独立模态窗口挂在 axApp.AXWindows 下的形态
+    let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    for w in wins {
+        if let mwNow = mw, CFEqual(w, mwNow) { continue }
+        let ident = axString(w, "AXIdentifier")
+        if ident == "open-panel" { continue }
+        let r = axString(w, kAXRoleAttribute)
+        let sub = axString(w, kAXSubroleAttribute)
+        let isDialogWin = (r == "AXSheet" || r == "AXDialog" || sub == "AXDialog" || sub == "AXSheet" || sub == "AXSystemDialog")
+        if isDialogWin {
+            appendUnique(w)
+        } else if axFind(w, maxDepth: 8, pred: { isCancelButtonElement($0) }) != nil &&
+                  axFind(w, maxDepth: 8, pred: { el in
+                      let role = axString(el, kAXRoleAttribute)
+                      guard role == "AXHeading" || role == "AXStaticText" else { return false }
+                      let txt = axString(el, kAXDescriptionAttribute) + " " + axString(el, kAXValueAttribute) + " " + axString(el, kAXTitleAttribute)
+                      return isRenameModalText(txt)
+                  }) != nil {
+            appendUnique(w)
+        }
+    }
+
+    var results: [DetectedModalDialog] = []
+    for container in rawContainers {
+        let tf = axFind(container, maxDepth: 10, pred: { axString($0, kAXRoleAttribute) == "AXTextField" })
+        let confirmBtn = axFind(container, maxDepth: 10, pred: { isConfirmButtonElement($0) })
+        let cancelBtn = axFind(container, maxDepth: 10, pred: { isCancelButtonElement($0) })
+
+        var headingTexts: [String] = []
+        var textNodes: [AXUIElement] = []
+        axFindAll(container, maxDepth: 10, pred: { el in
+            let r = axString(el, kAXRoleAttribute)
+            return r == "AXHeading" || r == "AXStaticText"
+        }, out: &textNodes)
+        for node in textNodes {
+            let txt = [axString(node, kAXTitleAttribute), axString(node, kAXValueAttribute), axString(node, kAXDescriptionAttribute)]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !txt.isEmpty {
+                headingTexts.append(txt)
+            }
+        }
+        let tfDesc = tf.map { axString($0, kAXDescriptionAttribute) } ?? ""
+        let containerTitle = axString(container, kAXTitleAttribute)
+        let joined = ([containerTitle, tfDesc] + headingTexts).joined(separator: " ")
+        let isRename = isRenameModalText(joined)
+        let titleSummary = headingTexts.first ?? (containerTitle.isEmpty ? (isRename ? "Rename this chat" : "modal_sheet") : containerTitle)
+
+        // 仅纳入真正带有交互按钮或重命名语义的模态容器，避免误判无按钮装饰层
+        if isRename || cancelBtn != nil || confirmBtn != nil {
+            results.append(DetectedModalDialog(
+                container: container,
+                kind: isRename ? "rename_chat" : "modal_sheet",
+                title: titleSummary,
+                textField: tf,
+                confirmBtn: confirmBtn,
+                cancelBtn: cancelBtn
+            ))
+        }
+    }
+    return results
+}
+
+func findRenameModal(_ axApp: AXUIElement) -> DetectedModalDialog? {
+    return findModalDialogs(axApp).first(where: { $0.kind == "rename_chat" && $0.textField != nil && $0.confirmBtn != nil })
+}
+
+/// 通过 CGEvent.postToPid 向目标进程定向发送单次键盘事件（不激活窗口、不抢前台焦点）。
+private func postKeyToPid(_ pid: pid_t, keyCode: CGKeyCode) -> Bool {
+    guard pid > 1,
+          let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+        return false
+    }
+    down.postToPid(pid)
+    usleep(40_000)
+    up.postToPid(pid)
+    return true
+}
+
+/// 安全关闭残留模态弹窗（仅触发 Cancel / AXCancel / Escape，绝不点击 Confirm/Delete）。
+func dismissModalDialogStrict(
+    _ axApp: AXUIElement,
+    target: DetectedModalDialog? = nil,
+    app: NSRunningApplication? = nil,
+    allowEscapeKey: Bool = true
+) -> ModalDismissResult {
+    let initial = target ?? findModalDialogs(axApp).first
+    guard let dlg = initial else {
+        return ModalDismissResult(hadModal: false, dismissed: true, modalKind: nil, method: nil, diagnostic: nil)
+    }
+
+    func modalsCleared() -> Bool {
+        return findModalDialogs(axApp).isEmpty
+    }
+
+    // 1. 优先点击 Cancel 按钮（最多尝试 2 次，每次重新查找按钮引用防 SwiftUI 视图重建失效）
+    for _ in 0..<2 {
+        let curCancel = findModalDialogs(axApp).first?.cancelBtn ?? dlg.cancelBtn
+        if let cbtn = curCancel {
+            _ = axPress(cbtn)
+            if waitUntil(timeoutSec: 1.0, intervalMs: 60, modalsCleared) {
+                return ModalDismissResult(
+                    hadModal: true,
+                    dismissed: true,
+                    modalKind: dlg.kind,
+                    method: "cancel_button",
+                    diagnostic: "dismissed_\(dlg.kind)_via_cancel_button"
+                )
+            }
+        }
+        usleep(80_000)
+    }
+
+    // 2. 回退调用 AXCancel（先容器，再文本框）
+    let curContainer = findModalDialogs(axApp).first?.container ?? dlg.container
+    _ = axCancel(curContainer)
+    if let tf = findModalDialogs(axApp).first?.textField ?? dlg.textField {
+        _ = axCancel(tf)
+    }
+    if waitUntil(timeoutSec: 0.9, intervalMs: 60, modalsCleared) {
+        return ModalDismissResult(
+            hadModal: true,
+            dismissed: true,
+            modalKind: dlg.kind,
+            method: "ax_cancel",
+            diagnostic: "dismissed_\(dlg.kind)_via_ax_cancel"
+        )
+    }
+
+    // 3. 最后兜底：向 Gemini.app 进程定向投递 Escape（virtualKey=53），不抢前台焦点
+    if allowEscapeKey, let pid = (app ?? getGeminiApp())?.processIdentifier {
+        for _ in 0..<2 {
+            _ = postKeyToPid(pid, keyCode: 53)
+            if waitUntil(timeoutSec: 0.9, intervalMs: 60, modalsCleared) {
+                return ModalDismissResult(
+                    hadModal: true,
+                    dismissed: true,
+                    modalKind: dlg.kind,
+                    method: "escape_key",
+                    diagnostic: "dismissed_\(dlg.kind)_via_escape_key"
+                )
+            }
+        }
+    }
+
+    return ModalDismissResult(
+        hadModal: true,
+        dismissed: false,
+        modalKind: dlg.kind,
+        method: nil,
+        diagnostic: "failed_to_dismiss_\(dlg.kind)_title=\(dlg.title)"
+    )
+}
+
+/// 仅在 explicit-setup 维护策略下调用：通过侧边栏右键上下文菜单 + Rename 模态弹窗精确重命名指定会话。
+/// 包含：前置残留弹窗清理、文本聚焦写回校验、Confirm 重试与弹窗消失校验，以及任意失败路径下的 Cancel/AXCancel/Escape 强制清理，绝不残留模态对话框！
+func renameConversationExplicit(
+    _ axApp: AXUIElement,
+    app: NSRunningApplication? = nil,
+    convId: String,
+    title: String
+) -> (ok: Bool, appliedTitle: String?, sidebarDesc: String?, warning: String?, modalDismissed: Bool?, modalDiagnostic: String?) {
     let cleanTitle = sanitizeSlotTitle(title)
     guard !cleanTitle.isEmpty else {
-        return (false, nil, nil, "重命名标题不能为空")
+        return (false, nil, nil, "重命名标题不能为空", nil, nil)
     }
+
+    // 前置清理：若之前残留了 Rename this chat 或其它模态弹窗，先安全关闭
+    let preModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+    if preModal.hadModal && !preModal.dismissed {
+        return (
+            false,
+            nil,
+            nil,
+            "重命名前检测到残留模态弹窗且自动关闭失败（\(preModal.diagnostic ?? "unknown")）",
+            false,
+            preModal.diagnostic
+        )
+    }
+
     let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    var modalMayBeOpen = false
+    var renameSucceeded = false
     defer {
+        if modalMayBeOpen && !renameSucceeded {
+            _ = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        }
         if search.scrolled, let origPos = search.scrollBefore, let wEnd = getMainWindow(axApp) {
             setSidebarScrollPos(wEnd, value: origPos)
             usleep(kSidebarScrollRestoreUs)
         }
     }
     guard let item = search.item else {
-        return (false, nil, nil, "未在侧边栏找到会话：\(convId)")
+        return (false, nil, nil, "未在侧边栏找到会话：\(convId)", preModal.hadModal ? true : nil, preModal.diagnostic)
     }
     if sidebarDescMatchesTitle(item.desc, expectedTitle: cleanTitle) {
-        return (true, cleanTitle, item.desc, nil)
+        renameSucceeded = true
+        return (true, cleanTitle, item.desc, nil, preModal.hadModal ? true : nil, preModal.diagnostic)
     }
 
     // SwiftUI 上下文菜单追踪循环常令 AXShowMenu 阻塞，先设置短超时防止长时间卡顿
@@ -780,88 +1072,106 @@ func renameConversationExplicit(_ axApp: AXUIElement, convId: String, title: Str
         return foundMenu != nil
     }
     guard let renameEntry = foundMenu else {
-        return (false, nil, item.desc, "未能打开侧边栏会话上下文菜单或未找到重命名菜单项")
+        return (false, nil, item.desc, "未能打开侧边栏会话上下文菜单或未找到重命名菜单项", preModal.hadModal ? true : nil, preModal.diagnostic)
     }
 
-    axPress(renameEntry.item)
+    modalMayBeOpen = true
+    _ = axPress(renameEntry.item)
 
-    func isCancelButton(_ el: AXUIElement) -> Bool {
-        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-        let id = axString(el, "AXIdentifier")
-        if id == "tab_stop_Cancel" { return true }
-        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return t == "cancel" || d == "cancel" || t == "取消" || d == "取消"
-    }
-
-    func isConfirmButton(_ el: AXUIElement) -> Bool {
-        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-        if isCancelButton(el) { return false }
-        let id = axString(el, "AXIdentifier")
-        if id == "tab_stop_Confirm" { return true }
-        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if t.contains("delete") || d.contains("delete") || t.contains("删除") || d.contains("删除") { return false }
-        let allowed: Set<String> = ["confirm", "rename", "ok", "save", "确认", "确定", "重命名", "保存"]
-        return allowed.contains(t) || allowed.contains(d)
-    }
-
-    func findRenameSheet() -> (sheet: AXUIElement, textField: AXUIElement, confirmBtn: AXUIElement, cancelBtn: AXUIElement?)? {
-        guard let mwNow = getMainWindow(axApp) else { return nil }
-        guard let sheet = axFind(mwNow, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }) else {
-            return nil
-        }
-        guard let tf = axFind(sheet, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXTextField" }),
-              let confirmBtn = axFind(sheet, maxDepth: 8, pred: { isConfirmButton($0) }) else {
-            return nil
-        }
-        // 双重核实这是重命名 Sheet 而非其它对话框（标题或输入框描述含 rename/重命名）
-        let tfDesc = axString(tf, kAXDescriptionAttribute).lowercased()
-        let headingOk = axFind(sheet, maxDepth: 8, pred: { el in
-            let r = axString(el, kAXRoleAttribute)
-            guard r == "AXHeading" || r == "AXStaticText" else { return false }
-            let txt = (axString(el, kAXDescriptionAttribute) + " " + axString(el, kAXValueAttribute) + " " + axString(el, kAXTitleAttribute)).lowercased()
-            return txt.contains("rename") || txt.contains("重命名")
-        }) != nil
-        guard tfDesc.contains("rename") || tfDesc.contains("重命名") || headingOk else {
-            return nil
-        }
-        let cancelBtn = axFind(sheet, maxDepth: 8, pred: { isCancelButton($0) })
-        return (sheet, tf, confirmBtn, cancelBtn)
-    }
-
-    var dialog: (sheet: AXUIElement, textField: AXUIElement, confirmBtn: AXUIElement, cancelBtn: AXUIElement?)? = nil
+    var dialog: DetectedModalDialog? = nil
     _ = waitUntil(timeoutSec: 2.5, intervalMs: 80) {
-        dialog = findRenameSheet()
+        dialog = findRenameModal(axApp)
         return dialog != nil
     }
-    guard let dlg = dialog else {
-        // 若意外弹出了非预期 Sheet，尝试取消清理
-        if let mwNow = getMainWindow(axApp),
-           let anySheet = axFind(mwNow, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }),
-           let cancelBtn = axFind(anySheet, maxDepth: 8, pred: { isCancelButton($0) }) {
-            axPress(cancelBtn)
-        }
-        return (false, nil, item.desc, "点击重命名菜单后未检测到 Rename 输入弹窗")
+    guard let dlg = dialog, let textField = dlg.textField, dlg.confirmBtn != nil else {
+        let cleanup = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        return (
+            false,
+            nil,
+            item.desc,
+            "点击重命名菜单后未检测到完整的 Rename 输入弹窗（cleanup=\(cleanup.diagnostic ?? "none")）",
+            cleanup.hadModal ? cleanup.dismissed : nil,
+            cleanup.diagnostic
+        )
     }
 
-    let setErr = AXUIElementSetAttributeValue(dlg.textField, kAXValueAttribute as CFString, cleanTitle as CFTypeRef)
-    usleep(120_000)
-    let readBack = axString(dlg.textField, kAXValueAttribute)
-    guard setErr == .success, readBack == cleanTitle else {
-        if let cancelBtn = dlg.cancelBtn {
-            axPress(cancelBtn)
+    // 1. 聚焦输入框并写入目标标题（写后回读校验，首轮未生效重试一次）
+    var writeOk = false
+    var lastSetErr: AXError = .failure
+    var lastReadBack = ""
+    for _ in 0..<2 {
+        let curTf = findRenameModal(axApp)?.textField ?? textField
+        _ = AXUIElementSetAttributeValue(curTf, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(60_000)
+        lastSetErr = AXUIElementSetAttributeValue(curTf, kAXValueAttribute as CFString, cleanTitle as CFTypeRef)
+        usleep(140_000)
+        lastReadBack = axString(curTf, kAXValueAttribute)
+        if lastSetErr == .success && lastReadBack == cleanTitle {
+            writeOk = true
+            break
         }
-        return (false, nil, item.desc, "写入重命名文本框失败（err=\(setErr.rawValue), readBack=\(readBack)）")
+    }
+    guard writeOk else {
+        let cleanup = dismissModalDialogStrict(axApp, target: dlg, app: app, allowEscapeKey: true)
+        return (
+            false,
+            nil,
+            item.desc,
+            "写入重命名文本框失败（err=\(lastSetErr.rawValue), readBack=\(lastReadBack), cleanup=\(cleanup.diagnostic ?? "none")）",
+            cleanup.hadModal ? cleanup.dismissed : nil,
+            cleanup.diagnostic
+        )
     }
 
-    axPress(dlg.confirmBtn)
+    // 2. 等待 Confirm 按钮启用
+    _ = waitUntil(timeoutSec: 1.0, intervalMs: 60) {
+        guard let curBtn = findRenameModal(axApp)?.confirmBtn else { return false }
+        return axBool(curBtn, kAXEnabledAttribute) != false
+    }
 
+    // 3. 确认提交并校验弹窗消失（最多 3 轮：Confirm axPress -> AXConfirm + Confirm axPress -> Return 键兜底）
+    var modalClosed = false
+    for attempt in 0..<3 {
+        if findRenameModal(axApp) == nil && findModalDialogs(axApp).isEmpty {
+            modalClosed = true
+            break
+        }
+        let curDlg = findRenameModal(axApp) ?? dlg
+        if let curBtn = curDlg.confirmBtn {
+            _ = axPress(curBtn)
+        }
+        if attempt >= 1, let curTf = curDlg.textField {
+            _ = AXUIElementPerformAction(curTf, kAXConfirmAction as CFString)
+        }
+        if attempt >= 2, let pid = (app ?? getGeminiApp())?.processIdentifier {
+            if let curTf = curDlg.textField {
+                _ = AXUIElementSetAttributeValue(curTf, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = postKeyToPid(pid, keyCode: 36) // Return
+        }
+        if waitUntil(timeoutSec: 1.4, intervalMs: 80, { findModalDialogs(axApp).isEmpty }) {
+            modalClosed = true
+            break
+        }
+    }
+
+    if !modalClosed {
+        let cleanup = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        return (
+            false,
+            nil,
+            item.desc,
+            "点击 Confirm 后 Rename 弹窗未关闭，已执行兜底关闭（cleanup=\(cleanup.diagnostic ?? "none")）",
+            cleanup.hadModal ? cleanup.dismissed : nil,
+            cleanup.diagnostic
+        )
+    }
+
+    // 4. 弹窗已关闭，等待侧边栏标题刷新
     var latestDesc: String? = nil
-    let updated = waitUntil(timeoutSec: 3.5, intervalMs: 100) {
+    let updated = waitUntil(timeoutSec: 3.0, intervalMs: 100) {
         guard let mwNow = getMainWindow(axApp) else { return false }
-        let sheetGone = axFind(mwNow, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }) == nil
-        guard sheetGone else { return false }
+        guard findModalDialogs(axApp).isEmpty else { return false }
         if let cur = findSidebarConversationById(mwNow, convId: convId) {
             latestDesc = cur.desc
             return sidebarDescMatchesTitle(cur.desc, expectedTitle: cleanTitle)
@@ -869,13 +1179,17 @@ func renameConversationExplicit(_ axApp: AXUIElement, convId: String, title: Str
         return false
     }
     if updated {
-        return (true, cleanTitle, latestDesc, nil)
+        renameSucceeded = true
+        return (true, cleanTitle, latestDesc, nil, preModal.hadModal ? true : nil, preModal.diagnostic)
     }
-    // 防御性清理：若确认按钮未关闭弹窗则按取消退出
-    if let mwNow = getMainWindow(axApp),
-       let stillSheet = axFind(mwNow, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }),
-       let cancelBtn = axFind(stillSheet, maxDepth: 8, pred: { isCancelButton($0) }) {
-        axPress(cancelBtn)
-    }
-    return (false, nil, latestDesc ?? item.desc, "提交重命名后未在 3.5s 内确认侧边栏标题刷新")
+
+    let cleanup = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+    return (
+        false,
+        nil,
+        latestDesc ?? item.desc,
+        "提交重命名后未在 3.0s 内确认侧边栏标题刷新",
+        cleanup.hadModal ? cleanup.dismissed : (preModal.hadModal ? true : nil),
+        cleanup.diagnostic ?? preModal.diagnostic
+    )
 }

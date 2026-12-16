@@ -76,6 +76,9 @@ struct JSONResult: Codable {
     var display_name: String?
     var renamed: Bool?
     var rename_warning: String?
+    var modal_dismissed: Bool?
+    var modal_kind: String?
+    var modal_diagnostic: String?
 
     var submission_state: String? // confirmed | pending_send | submission_unknown | failed
     var draft_protected: Bool?

@@ -259,7 +259,7 @@ func dispatchCommand() -> JSONResult {
         return JSONResult(
             ok: false,
             code: HelperExitCode.invalidArgs.rawValue,
-            error: "用法: gemini-agent-ax <self-test|check|resolve-mount|conv-status|send|stop|prepare-slot> [options]"
+            error: "用法: gemini-agent-ax <self-test|check|resolve-mount|dismiss-modal|conv-status|send|stop|prepare-slot|rename-slot> [options]"
         )
     }
 
@@ -519,6 +519,29 @@ func dispatchCommand() -> JSONResult {
             failures.append("stop_diag_uncertain_priority")
         }
 
+        // 10. Rename this chat 模态弹窗识别与按钮安全判定
+        if !isRenameModalText("Rename this chat") || !isRenameModalText("重命名此对话") {
+            failures.append("rename_modal_text_match")
+        }
+        if isRenameModalText("Delete this chat") {
+            failures.append("rename_modal_text_reject_delete")
+        }
+        if !isModalCancelButton(id: "tab_stop_Cancel", title: "Cancel", desc: "") ||
+           !isModalCancelButton(id: "", title: "取消", desc: "") {
+            failures.append("modal_cancel_btn_match")
+        }
+        if isModalCancelButton(id: "tab_stop_Confirm", title: "Confirm", desc: "") {
+            failures.append("modal_cancel_btn_reject_confirm")
+        }
+        if !isModalConfirmButton(id: "tab_stop_Confirm", title: "Confirm", desc: "") ||
+           !isModalConfirmButton(id: "", title: "确认", desc: "") {
+            failures.append("modal_confirm_btn_match")
+        }
+        if isModalConfirmButton(id: "", title: "Delete", desc: "") ||
+           isModalConfirmButton(id: "tab_stop_Cancel", title: "Cancel", desc: "") {
+            failures.append("modal_confirm_btn_reject_delete_or_cancel")
+        }
+
         let passed = failures.isEmpty
         return JSONResult(
             ok: passed,
@@ -673,6 +696,48 @@ func dispatchCommand() -> JSONResult {
         )
     }
 
+    // MARK: - dismiss-modal (Safe Non-Destructive Stale Modal Cleanup)
+
+    if cmd == "dismiss-modal" {
+        let appRes = resolveGeminiApp(policy: .strictBackground)
+        guard let app = appRes.app else {
+            return JSONResult(ok: false, code: appRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: appRes.error, gemini_running: false, elapsed_ms: elapsedMs())
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
+        guard winRes.window != nil else {
+            return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, gemini_running: true, main_window_available: false, elapsed_ms: elapsedMs())
+        }
+        let modalRes = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if modalRes.hadModal && !modalRes.dismissed {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                message: "modal_dismiss_failed",
+                error: "检测到残留模态弹窗(\(modalRes.modalKind ?? "unknown"))且安全关闭失败：\(modalRes.diagnostic ?? "unknown")",
+                gemini_running: true,
+                main_window_available: true,
+                modal_dismissed: false,
+                modal_kind: modalRes.modalKind,
+                modal_diagnostic: modalRes.diagnostic,
+                elapsed_ms: elapsedMs()
+            )
+        }
+        return JSONResult(
+            ok: true,
+            code: 0,
+            policy: RunPolicy.strictBackground.rawValue,
+            message: modalRes.hadModal ? "modal_dismissed" : "no_modal",
+            gemini_running: true,
+            main_window_available: true,
+            modal_dismissed: modalRes.hadModal,
+            modal_kind: modalRes.modalKind,
+            modal_diagnostic: modalRes.diagnostic,
+            elapsed_ms: elapsedMs()
+        )
+    }
+
     // MARK: - conv-status (Strict Read-Only unless explicit whitelist allows single tool approval)
 
     if cmd == "conv-status" {
@@ -710,6 +775,22 @@ func dispatchCommand() -> JSONResult {
         let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
         guard winRes.window != nil else {
             return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, gemini_running: true, main_window_available: false, conv_id: convId, elapsed_ms: elapsedMs())
+        }
+        let preModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if preModal.hadModal && !preModal.dismissed {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "conv-status 前检测到残留模态弹窗且自动关闭失败：\(preModal.diagnostic ?? "unknown")",
+                gemini_running: true,
+                main_window_available: true,
+                conv_id: convId,
+                modal_dismissed: false,
+                modal_kind: preModal.modalKind,
+                modal_diagnostic: preModal.diagnostic,
+                elapsed_ms: elapsedMs()
+            )
         }
         let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .strictBackground)
         guard sbRes.ok else {
@@ -963,6 +1044,22 @@ func dispatchCommand() -> JSONResult {
         guard winRes.window != nil else {
             return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
         }
+        // 发送前兜底防御：检测并安全关闭残留的 Rename this chat 或同类模态确认弹窗，防止后续任务卡死
+        let preSendModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if preSendModal.hadModal && !preSendModal.dismissed {
+            return JSONResult(
+                ok: false,
+                code: HelperExitCode.slotUnhealthy.rawValue,
+                policy: RunPolicy.strictBackground.rawValue,
+                error: "发送前检测到残留模态弹窗(\(preSendModal.modalKind ?? "unknown"))且自动关闭失败：\(preSendModal.diagnostic ?? "unknown")",
+                conv_id: convId,
+                modal_dismissed: false,
+                modal_kind: preSendModal.modalKind,
+                modal_diagnostic: preSendModal.diagnostic,
+                submission_state: SubmissionOutcomeState.preSendFailed.rawValue,
+                elapsed_ms: elapsedMs()
+            )
+        }
         let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .strictBackground)
         guard sbRes.ok else {
             return JSONResult(ok: false, code: sbRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: sbRes.error, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
@@ -1042,6 +1139,9 @@ func dispatchCommand() -> JSONResult {
             conv_id: convId,
             conv_found: true,
             pending_send: (sub.state == .pendingSend),
+            modal_dismissed: preSendModal.hadModal ? true : nil,
+            modal_kind: preSendModal.modalKind,
+            modal_diagnostic: preSendModal.diagnostic,
             submission_state: sub.state.rawValue,
             draft_protected: sub.draftProtected,
             draft_len: sub.draftLen > 0 ? sub.draftLen : nil,
@@ -1081,6 +1181,10 @@ func dispatchCommand() -> JSONResult {
         let winRes = resolveMainWindow(axApp, app: app, policy: .strictBackground)
         guard winRes.window != nil else {
             return JSONResult(ok: false, code: winRes.code.rawValue, policy: RunPolicy.strictBackground.rawValue, error: winRes.error, conv_id: convId, stopped: false, elapsed_ms: elapsedMs())
+        }
+        let preStopModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if preStopModal.hadModal && !preStopModal.dismissed {
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "stop 前检测到残留模态弹窗且自动关闭失败：\(preStopModal.diagnostic ?? "unknown")", conv_id: convId, modal_dismissed: false, modal_kind: preStopModal.modalKind, modal_diagnostic: preStopModal.diagnostic, stopped: false, elapsed_ms: elapsedMs())
         }
         let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .strictBackground)
         guard sbRes.ok else {
@@ -1289,6 +1393,10 @@ func dispatchCommand() -> JSONResult {
         guard let mw = winRes.window else {
             return JSONResult(ok: false, code: winRes.code.rawValue, policy: policy.rawValue, error: winRes.error, elapsed_ms: elapsedMs())
         }
+        let prePrepModal = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
+        if prePrepModal.hadModal && !prePrepModal.dismissed {
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: policy.rawValue, error: "prepare-slot 前检测到残留模态弹窗且自动关闭失败：\(prePrepModal.diagnostic ?? "unknown")", modal_dismissed: false, modal_kind: prePrepModal.modalKind, modal_diagnostic: prePrepModal.diagnostic, elapsed_ms: elapsedMs())
+        }
         let sbRes = checkOrEnsureSidebarVisible(axApp, policy: .explicitSetup)
         guard sbRes.ok else {
             return JSONResult(ok: false, code: sbRes.code.rawValue, policy: policy.rawValue, error: sbRes.error, elapsed_ms: elapsedMs())
@@ -1420,9 +1528,9 @@ func dispatchCommand() -> JSONResult {
             )
         }
 
-        // 在同一次 explicit-setup 维护窗口内尝试精确重命名侧边栏会话；若 UI 改版失败则安全降级不阻断建槽！
+        // 在同一次 explicit-setup 维护窗口内尝试精确重命名侧边栏会话；若 UI 改版失败则安全降级不阻断建槽，且确保不残留弹窗！
         let renameSnap = captureDesktopSnapshot(app: app, mw: mw)
-        let renameRes = renameConversationExplicit(axApp, convId: newConvId, title: targetSlotName)
+        let renameRes = renameConversationExplicit(axApp, app: app, convId: newConvId, title: targetSlotName)
         let renameRestore = restoreDesktopSnapshot(renameSnap, app: app, axApp: axApp)
         let allRestoreSteps = restoreSteps + renameRestore
         let fallbackDesc = (renameRes.sidebarDesc ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1443,6 +1551,8 @@ func dispatchCommand() -> JSONResult {
             display_name: finalDisplayName,
             renamed: renameRes.ok,
             rename_warning: renameRes.warning,
+            modal_dismissed: renameRes.modalDismissed ?? (prePrepModal.hadModal ? true : nil),
+            modal_diagnostic: renameRes.modalDiagnostic ?? prePrepModal.diagnostic,
             desktop_restored: restored || !renameRestore.isEmpty,
             restore_steps: allRestoreSteps,
             elapsed_ms: elapsedMs()
@@ -1511,7 +1621,7 @@ func dispatchCommand() -> JSONResult {
         }
         defer { restoreOnce() }
 
-        let renameRes = renameConversationExplicit(axApp, convId: convId, title: cleanName)
+        let renameRes = renameConversationExplicit(axApp, app: app, convId: convId, title: cleanName)
         restoreOnce()
         guard renameRes.ok else {
             return JSONResult(
@@ -1525,6 +1635,8 @@ func dispatchCommand() -> JSONResult {
                 sidebar_desc: renameRes.sidebarDesc,
                 renamed: false,
                 rename_warning: renameRes.warning,
+                modal_dismissed: renameRes.modalDismissed,
+                modal_diagnostic: renameRes.modalDiagnostic,
                 desktop_restored: restored,
                 restore_steps: restoreSteps,
                 elapsed_ms: elapsedMs()
@@ -1543,6 +1655,8 @@ func dispatchCommand() -> JSONResult {
             sidebar_desc: renameRes.sidebarDesc,
             display_name: renameRes.appliedTitle ?? cleanName,
             renamed: true,
+            modal_dismissed: renameRes.modalDismissed,
+            modal_diagnostic: renameRes.modalDiagnostic,
             desktop_restored: restored,
             restore_steps: restoreSteps,
             elapsed_ms: elapsedMs()
