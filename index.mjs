@@ -22,10 +22,13 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
     options?.allowPreparePool === true || process.env.GEMINI_AGENT_ALLOW_PREPARE_POOL === "1"
   const autoPrepareSlot = () =>
     options?.autoPrepareSlot === true || process.env.GEMINI_AGENT_AUTO_PREPARE_SLOT === "1"
+  const requireCallerIdentity = () =>
+    options?.requireCallerIdentity === true || process.env.GEMINI_AGENT_REQUIRE_CALLER_ID === "1"
   const allowUiSetup = () => allowPreparePool() || autoPrepareSlot()
   const bridgeFlags = () => ({
     allowPreparePool: allowPreparePool(),
     autoPrepareSlot: autoPrepareSlot(),
+    requireCallerIdentity: requireCallerIdentity(),
   })
 
   return {
@@ -100,6 +103,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
           },
           required: ["task_id"],
         },
+        bridgeFlags,
       ),
       cancel: defineTool(
         ctx,
@@ -112,6 +116,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
           },
           required: ["task_id"],
         },
+        bridgeFlags,
       ),
       capabilities: defineTool(
         ctx,
@@ -177,6 +182,7 @@ export const GeminiAgentTools = async (ctx = {}, options = {}) => {
             all: { type: "boolean", description: "Include completed/failed historical tasks (default false)." },
           },
         },
+        bridgeFlags,
       ),
     },
   }

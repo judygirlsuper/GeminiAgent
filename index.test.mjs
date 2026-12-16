@@ -7,11 +7,13 @@ import { join } from "node:path"
 import test from "node:test"
 import * as mod from "./index.mjs"
 import {
+  CALLER_FORBIDDEN_CODE,
   GeminiAgentToolError,
   STRICT_BACKGROUND_BLOCKED_CODE,
   buildCallerId,
   checkPlatform,
   invokeBridge,
+  resolveCallerIdentity,
 } from "./magpie_plugin/bridge.mjs"
 
 test("exports only plugin factory function and async-only 55s-safe tool schemas", async () => {
@@ -132,10 +134,118 @@ test("prepare_pool and manage_pool(rename_slot) disabled throw GeminiAgentToolEr
 })
 
 test("buildCallerId isolates callers and rejects wildcards", () => {
-  assert.equal(buildCallerId({ agent: "claude" }, {}), "magpie_claude")
-  assert.equal(buildCallerId({ agent: "*" }, {}), "magpie_tools")
-  assert.equal(buildCallerId({}, { agent: "  " }), "magpie_tools")
-  assert.equal(buildCallerId({ agent: "Cursor/Agent 1" }, {}), "magpie_Cursor_Agent_1")
+  const opts = { ignoreEnv: true }
+  assert.equal(buildCallerId({ agent: "claude" }, {}, opts), "magpie_claude")
+  assert.equal(buildCallerId({ agent: "*" }, {}, opts), "magpie_tools")
+  assert.equal(buildCallerId({}, { agent: "  " }, opts), "magpie_tools")
+  assert.equal(buildCallerId({ agent: "Cursor/Agent 1" }, {}, opts), "magpie_Cursor_Agent_1")
+})
+
+test("resolveCallerIdentity uses explicit agent/client, hashed session/directory, env, or marks shared_default non-isolated", () => {
+  const opts = { ignoreEnv: true }
+
+  // 1. Explicit agent / client / caller fields
+  const byAgent = resolveCallerIdentity({ agent: "claude" }, { sessionID: "sess-1" }, opts)
+  assert.deepEqual(byAgent, { callerId: "magpie_claude", source: "agent", isolated: true })
+
+  const byClient = resolveCallerIdentity({ clientName: "Codex CLI" }, {}, opts)
+  assert.deepEqual(byClient, { callerId: "magpie_Codex_CLI", source: "agent", isolated: true })
+
+  const byPluginCaller = resolveCallerIdentity({}, { caller: "cursor" }, opts)
+  assert.deepEqual(byPluginCaller, { callerId: "magpie_cursor", source: "agent", isolated: true })
+
+  // 2. Session ID fallback (hashed, deterministic, isolates distinct sessions)
+  const bySessA = resolveCallerIdentity({ sessionID: "sess-alpha" }, {}, opts)
+  const bySessB = resolveCallerIdentity({ sessionId: "sess-beta" }, {}, opts)
+  assert.equal(bySessA.source, "session")
+  assert.equal(bySessA.isolated, true)
+  assert.match(bySessA.callerId, /^magpie_sess_[a-f0-9]{16}$/)
+  assert.notEqual(bySessA.callerId, bySessB.callerId)
+
+  // 3. Directory/worktree fallback (hashed so raw local paths never leak)
+  const byDir = resolveCallerIdentity({}, { directory: "/tmp/workspace-alpha" }, opts)
+  assert.equal(byDir.source, "directory")
+  assert.equal(byDir.isolated, true)
+  assert.match(byDir.callerId, /^magpie_dir_[a-f0-9]{16}$/)
+  assert.equal(byDir.callerId.includes("workspace-alpha"), false)
+
+  // 4. Environment override when enabled
+  const prevEnv = process.env.GEMINI_AGENT_CALLER_ID
+  process.env.GEMINI_AGENT_CALLER_ID = "custom-runner"
+  try {
+    const byEnv = resolveCallerIdentity({}, {})
+    assert.deepEqual(byEnv, { callerId: "magpie_custom-runner", source: "env", isolated: true })
+  } finally {
+    if (prevEnv === undefined) delete process.env.GEMINI_AGENT_CALLER_ID
+    else process.env.GEMINI_AGENT_CALLER_ID = prevEnv
+  }
+
+  // 5. Fallback to shared default is explicitly marked non-isolated
+  const fallback = resolveCallerIdentity({}, {}, opts)
+  assert.deepEqual(fallback, { callerId: "magpie_tools", source: "shared_default", isolated: false })
+})
+
+test("requireCallerIdentity fails closed with code 24 for unidentified callers across all tools", async () => {
+  const prevCaller = process.env.GEMINI_AGENT_CALLER_ID
+  const prevReq = process.env.GEMINI_AGENT_REQUIRE_CALLER_ID
+  delete process.env.GEMINI_AGENT_CALLER_ID
+  delete process.env.GEMINI_AGENT_REQUIRE_CALLER_ID
+  try {
+    const hooks = await mod.GeminiAgentTools({}, { requireCallerIdentity: true })
+    for (const [toolName, args] of [
+      ["status", {}],
+      ["get_result", { task_id: "t_demo" }],
+      ["cancel", { task_id: "t_demo" }],
+      ["submit", { dir: "/tmp/demo", brief_text: "hello" }],
+    ]) {
+      await assert.rejects(
+        async () => {
+          await hooks.tool[toolName].execute(args, {})
+        },
+        (err) => {
+          assert.ok(err instanceof GeminiAgentToolError)
+          assert.equal(err.code, CALLER_FORBIDDEN_CODE)
+          assert.equal(err.code, 24)
+          assert.match(err.message, /requireCallerIdentity=true/)
+          return true
+        },
+      )
+    }
+  } finally {
+    if (prevCaller !== undefined) process.env.GEMINI_AGENT_CALLER_ID = prevCaller
+    if (prevReq !== undefined) process.env.GEMINI_AGENT_REQUIRE_CALLER_ID = prevReq
+  }
+})
+
+test("bridge annotates caller_isolation and warns when falling back to shared_default", async () => {
+  const tmpState = mkdtempSync(join(tmpdir(), "ga-js-iso-"))
+  const prevState = process.env.GEMINI_AGENT_STATE_DIR
+  process.env.GEMINI_AGENT_STATE_DIR = tmpState
+  try {
+    const sharedRes = await invokeBridge(
+      "manage_pool",
+      { action: "list" },
+      {},
+      {},
+      { platform: "darwin", ignoreCallerEnv: true },
+    )
+    assert.equal(sharedRes.caller_isolation, "shared_default")
+    assert.match(sharedRes.caller_isolation_warning, /NOT isolated/)
+
+    const isolatedRes = await invokeBridge(
+      "manage_pool",
+      { action: "list" },
+      { sessionID: "sess-isolated-1" },
+      {},
+      { platform: "darwin", ignoreCallerEnv: true, requireCallerIdentity: true },
+    )
+    assert.equal(isolatedRes.caller_isolation, "session")
+    assert.equal(isolatedRes.caller_isolation_warning, undefined)
+  } finally {
+    if (prevState === undefined) delete process.env.GEMINI_AGENT_STATE_DIR
+    else process.env.GEMINI_AGENT_STATE_DIR = prevState
+    rmSync(tmpState, { recursive: true, force: true })
+  }
 })
 
 test("non-macOS platforms throw GeminiAgentToolError without spawning python", async () => {

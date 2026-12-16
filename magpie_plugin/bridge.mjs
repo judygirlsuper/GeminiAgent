@@ -1,5 +1,6 @@
 // Zero-dependency Node/Bun bridge for GeminiAgent Magpie plugin tools.
 import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
 import { delimiter, dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -9,6 +10,7 @@ export const PACKAGE_ROOT = resolve(HERE, "..")
 export const DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 export const STRICT_BACKGROUND_BLOCKED_CODE = 12
 export const APP_UNAVAILABLE_CODE = 11
+export const CALLER_FORBIDDEN_CODE = 24
 
 const shellQuote = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, "'\\''")}'`)
 
@@ -30,6 +32,46 @@ export const RENAME_SLOT_DISABLED_RESULT = Object.freeze({
     "to preserve strict zero-popup mode. Enable plugin option allowPreparePool=true in Magpie, or run " +
     `\`PYTHONPATH=${shellQuote(PACKAGE_ROOT)} python3 -m gemini_agent.cli --json rename-slot --conv-id <conv_id> --name <new_name>\` manually.`,
 })
+
+export const CALLER_IDENTITY_REQUIRED_RESULT = Object.freeze({
+  ok: false,
+  code: CALLER_FORBIDDEN_CODE,
+  error:
+    "Caller identity is required (requireCallerIdentity=true), but the host did not provide an agent, " +
+    "client, session, or workspace identifier. Refusing to fall back to the shared 'magpie_tools' caller ID " +
+    "so tasks and results cannot mix across unidentified agents. Configure the host to pass caller identity, " +
+    "set GEMINI_AGENT_CALLER_ID, or disable requireCallerIdentity if shared-caller mode is acceptable.",
+})
+
+const AGENT_IDENTITY_KEYS = ["agent", "agentName", "agentId", "client", "clientName", "caller"]
+const SESSION_IDENTITY_KEYS = ["sessionID", "sessionId", "session_id"]
+const WORKSPACE_IDENTITY_KEYS = ["directory", "worktree"]
+
+function sanitizeCallerToken(raw) {
+  const s = typeof raw === "string" ? raw.trim() : ""
+  if (!s || s === "*") return ""
+  const clean = s.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+|[._-]+$/g, "")
+  if (!clean || clean === "*") return ""
+  return clean
+}
+
+function firstRawValue(sources, keys) {
+  for (const src of sources) {
+    if (!src || typeof src !== "object") continue
+    for (const key of keys) {
+      const val = src[key]
+      if (typeof val === "string") {
+        const trimmed = val.trim()
+        if (trimmed && trimmed !== "*") return trimmed
+      }
+    }
+  }
+  return ""
+}
+
+function hashIdentity(raw) {
+  return createHash("sha256").update(raw).digest("hex").slice(0, 16)
+}
 
 export class GeminiAgentToolError extends Error {
   constructor(payload) {
@@ -58,13 +100,48 @@ export function checkPlatform(platform = process.platform) {
   return null
 }
 
-export function buildCallerId(execCtx, pluginCtx) {
-  const raw = execCtx?.agent ?? pluginCtx?.agent ?? ""
-  const s = typeof raw === "string" ? raw.trim() : ""
-  if (!s || s === "*") return "magpie_tools"
-  const clean = s.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+|[._-]+$/g, "")
-  if (!clean || clean === "*") return "magpie_tools"
-  return (clean.startsWith("magpie_") ? clean : `magpie_${clean}`).slice(0, 64)
+export function resolveCallerIdentity(execCtx, pluginCtx, opts = {}) {
+  const sources = [execCtx, pluginCtx]
+
+  // 1. Explicit agent / client / caller identifier (preferred).
+  for (const src of sources) {
+    if (!src || typeof src !== "object") continue
+    for (const key of AGENT_IDENTITY_KEYS) {
+      const clean = sanitizeCallerToken(src[key])
+      if (clean) {
+        const callerId = (clean.startsWith("magpie_") ? clean : `magpie_${clean}`).slice(0, 64)
+        return { callerId, source: "agent", isolated: true }
+      }
+    }
+  }
+
+  // 2. Session-scoped identifier (hashed so session tokens are never stored verbatim).
+  const rawSession = firstRawValue(sources, SESSION_IDENTITY_KEYS)
+  if (rawSession) {
+    return { callerId: `magpie_sess_${hashIdentity(rawSession)}`, source: "session", isolated: true }
+  }
+
+  // 3. Workspace/directory-scoped identifier (hashed so local filesystem paths are never leaked).
+  const rawWorkspace = firstRawValue(sources, WORKSPACE_IDENTITY_KEYS)
+  if (rawWorkspace) {
+    return { callerId: `magpie_dir_${hashIdentity(rawWorkspace)}`, source: "directory", isolated: true }
+  }
+
+  // 4. Explicit environment override when configured by the host launcher.
+  if (opts?.ignoreEnv !== true) {
+    const envClean = sanitizeCallerToken(process.env.GEMINI_AGENT_CALLER_ID)
+    if (envClean) {
+      const callerId = (envClean.startsWith("magpie_") ? envClean : `magpie_${envClean}`).slice(0, 64)
+      return { callerId, source: "env", isolated: true }
+    }
+  }
+
+  // 5. Fallback: shared default (explicitly marked non-isolated).
+  return { callerId: "magpie_tools", source: "shared_default", isolated: false }
+}
+
+export function buildCallerId(execCtx, pluginCtx, opts = {}) {
+  return resolveCallerIdentity(execCtx, pluginCtx, opts).callerId
 }
 
 export async function invokeBridge(tool, args, execCtx, pluginCtx, extra = {}) {
@@ -76,12 +153,20 @@ export async function invokeBridge(tool, args, execCtx, pluginCtx, extra = {}) {
     throw new Error("GeminiAgent tool call aborted")
   }
 
+  const identity = resolveCallerIdentity(execCtx, pluginCtx, {
+    ignoreEnv: extra.ignoreCallerEnv === true,
+  })
+  const requireCallerIdentity =
+    extra.requireCallerIdentity === true || process.env.GEMINI_AGENT_REQUIRE_CALLER_ID === "1"
+  if (requireCallerIdentity && !identity.isolated) {
+    throw new GeminiAgentToolError(CALLER_IDENTITY_REQUIRED_RESULT)
+  }
+
   const pythonBin = process.env.GEMINI_AGENT_PYTHON || "python3"
-  const callerId = buildCallerId(execCtx, pluginCtx)
   const payloadObj = {
     tool,
     arguments: args && typeof args === "object" && !Array.isArray(args) ? args : {},
-    caller_id: callerId,
+    caller_id: identity.callerId,
   }
   if (extra.allowPreparePool === true) {
     payloadObj.allow_prepare_pool = true
@@ -204,6 +289,21 @@ export async function invokeBridge(tool, args, execCtx, pluginCtx, extra = {}) {
         (result && typeof result === "object" && result.ok === false)
       if (failed) {
         finishErr(new GeminiAgentToolError(result))
+        return
+      }
+      if (result && typeof result === "object" && !Array.isArray(result)) {
+        const annotated = { ...result }
+        if (annotated.caller_isolation === undefined) {
+          annotated.caller_isolation = identity.source
+        }
+        if (!identity.isolated && annotated.caller_isolation_warning === undefined) {
+          annotated.caller_isolation_warning =
+            "Host did not provide an agent, client, session, or workspace identifier; " +
+            "using shared default caller_id 'magpie_tools'. Tasks and results are NOT isolated " +
+            "across unidentified agents. Enable plugin option requireCallerIdentity=true " +
+            "(or GEMINI_AGENT_REQUIRE_CALLER_ID=1) to fail closed."
+        }
+        finishOk(annotated)
         return
       }
       finishOk(result)
