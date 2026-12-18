@@ -704,6 +704,7 @@ class TaskScheduler:
                 "auto_cleanup_worktree": bool(auto_cleanup_worktree),
                 "enable_quality_gate": bool(enable_quality_gate),
                 "policy_fingerprint_at_submit": proj_policy.fingerprint,
+                "ui_model_name": "",
             },
         )
         if admit_status == "guardrail_blocked" or not gd.allowed:
@@ -1227,7 +1228,13 @@ class TaskScheduler:
                 return
 
             increment_turns = True
-            self.store.update_task(tid, state=TaskState.RUNNING)
+            raw_ui_model = data_send.get("ui_model_name")
+            ui_model_name = " ".join(str(raw_ui_model).split()).strip()[:64] if isinstance(raw_ui_model, str) else ""
+            cur_send_rec = self.store.get_task(tid, allow_all_callers=True)
+            send_meta = dict(cur_send_rec.metadata if cur_send_rec else task.metadata)
+            send_meta["ui_model_name"] = ui_model_name
+            task.metadata["ui_model_name"] = ui_model_name
+            self.store.update_task(tid, state=TaskState.RUNNING, metadata=send_meta)
 
             # 4. 监控主循环（文件安全交付 + 辅助日志唤醒 + 周期 AX 权威核验 + 实时白名单指纹校验）
             last_ax_check_mono = time.monotonic()

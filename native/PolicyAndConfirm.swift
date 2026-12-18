@@ -6,12 +6,8 @@ import Foundation
 
 /// 解析工具确认卡片标题，提取工具名称。
 func extractToolConfirmationName(_ text: String) -> String? {
-    let patterns = [
-        #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
-        #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
-    ]
     let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for pattern in patterns {
+    for pattern in GeminiUISelectors.toolConfirmTitlePatterns {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
               let range = Range(match.range(at: 1), in: title) else { continue }
@@ -23,8 +19,9 @@ func extractToolConfirmationName(_ text: String) -> String? {
 /// 剥离按钮 AXIdentifier 固定技术前缀 `tab_stop_`，避免技术前缀中的 `stop` 干扰语义分词。
 private func stripTechnicalButtonIdPrefix(_ id: String) -> String {
     let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.lowercased().hasPrefix("tab_stop_") {
-        return String(trimmed.dropFirst("tab_stop_".count))
+    let prefix = GeminiUISelectors.technicalButtonIdPrefix
+    if trimmed.lowercased().hasPrefix(prefix) {
+        return String(trimmed.dropFirst(prefix.count))
     }
     return trimmed
 }
@@ -33,29 +30,11 @@ private func stripTechnicalButtonIdPrefix(_ id: String) -> String {
 private func containsForbiddenAllowScope(id: String, title: String, desc: String) -> Bool {
     let cleanId = stripTechnicalButtonIdPrefix(id)
     let combined = "\(cleanId) \(title) \(desc)".lowercased()
-    let forbiddenWords: Set<String> = [
-        "always",
-        "session",
-        "remember",
-        "forever",
-        "all",
-    ]
     let tokens = Set(combined.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
-    if !tokens.isDisjoint(with: forbiddenWords) {
+    if !tokens.isDisjoint(with: GeminiUISelectors.forbiddenAllowScopeWords) {
         return true
     }
-    let forbiddenSubstrings = [
-        "始终",
-        "总是",
-        "永久",
-        "整个会话",
-        "本会话",
-        "记住",
-        "不再询问",
-        "全部",
-        "所有",
-    ]
-    return forbiddenSubstrings.contains(where: { combined.contains($0) })
+    return GeminiUISelectors.forbiddenAllowScopeSubstrings.contains(where: { combined.contains($0) })
 }
 
 /// 显式携带“仅允许一次 / Allow once”语义的一次性按钮判断（前置否定词与永久范围双重门禁）。
@@ -67,13 +46,15 @@ func isExplicitAllowOnceButton(id: String, title: String, desc: String) -> Bool 
         return false
     }
     let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    if idTrim == "tab_stop_允许一次" || idTrim.lowercased() == "tab_stop_allow_once" {
+    if GeminiUISelectors.explicitAllowOnceExactIds.contains(idTrim) ||
+       GeminiUISelectors.explicitAllowOnceLowerIds.contains(idTrim.lowercased()) {
         return true
     }
     for candidate in [title, desc] {
         let t = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         let tl = t.lowercased()
-        if t == "允许一次" || t == "仅允许一次" || tl == "allow once" {
+        if GeminiUISelectors.explicitAllowOnceExactLabels.contains(t) ||
+           GeminiUISelectors.explicitAllowOnceLowerLabels.contains(tl) {
             return true
         }
     }
@@ -89,13 +70,15 @@ func isBareAllowCandidateButton(id: String, title: String, desc: String) -> Bool
         return false
     }
     let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    if idTrim == "tab_stop_允许" || idTrim.lowercased() == "tab_stop_allow" {
+    if GeminiUISelectors.bareAllowExactIds.contains(idTrim) ||
+       GeminiUISelectors.bareAllowLowerIds.contains(idTrim.lowercased()) {
         return true
     }
     for candidate in [title, desc] {
         let t = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         let tl = t.lowercased()
-        if t == "允许" || tl == "allow" {
+        if GeminiUISelectors.bareAllowExactLabels.contains(t) ||
+           GeminiUISelectors.bareAllowLowerLabels.contains(tl) {
             return true
         }
     }
@@ -107,45 +90,14 @@ func isBareAllowCandidateButton(id: String, title: String, desc: String) -> Bool
 private func containsNegativeAllowDirective(id: String, title: String, desc: String) -> Bool {
     let cleanId = stripTechnicalButtonIdPrefix(id)
     let combined = "\(cleanId) \(title) \(desc)".lowercased()
-    let enNegSubstrings = [
-        "don't",
-        "do not",
-        "dont",
-        "won't",
-        "cannot",
-        "can't",
-    ]
-    if enNegSubstrings.contains(where: { combined.contains($0) }) {
+    if GeminiUISelectors.negativeAllowEnSubstrings.contains(where: { combined.contains($0) }) {
         return true
     }
-    let enNegWords: Set<String> = [
-        "not",
-        "never",
-        "deny",
-        "decline",
-        "reject",
-        "cancel",
-        "block",
-        "disable",
-        "refuse",
-        "forbid",
-        "no",
-    ]
     let tokens = Set(combined.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
-    if !tokens.isDisjoint(with: enNegWords) {
+    if !tokens.isDisjoint(with: GeminiUISelectors.negativeAllowEnWords) {
         return true
     }
-    let zhNegSubstrings = [
-        "不",
-        "否",
-        "拒绝",
-        "取消",
-        "禁止",
-        "阻止",
-        "勿",
-        "别",
-    ]
-    return zhNegSubstrings.contains(where: { combined.contains($0) })
+    return GeminiUISelectors.negativeAllowZhSubstrings.contains(where: { combined.contains($0) })
 }
 
 /// 严格识别确认卡内的「肯定型永久/会话级允许」对照按钮（仅接受显式肯定文案/标识，彻底排斥 Don't allow all / Deny all 等否定选项）。
@@ -155,41 +107,22 @@ func isPermanentOrSessionAllowButton(id: String, title: String, desc: String) ->
     }
     let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
     let idLow = idTrim.lowercased()
-    let exactPermanentIds: Set<String> = [
-        "tab_stop_始终允许",
-        "tab_stop_允许整个会话",
-        "tab_stop_本会话始终允许",
-        "tab_stop_always_allow",
-        "tab_stop_allow_always",
-        "tab_stop_allow_session",
-        "tab_stop_allow_for_session",
-        "tab_stop_allow_all",
-    ]
-    if exactPermanentIds.contains(idTrim) || exactPermanentIds.contains(idLow) {
+    if GeminiUISelectors.permanentAllowExactIds.contains(idTrim) ||
+       GeminiUISelectors.permanentAllowExactIds.contains(idLow) {
         return true
     }
-
-    let enPatterns = [
-        #"^always\s+allow(?:\s+[a-z0-9 _-]{1,32})?$"#,
-        #"^allow\s+(?:always|all|for\s+(?:this\s+)?session|in\s+(?:this\s+)?session)(?:\s+[a-z0-9 _-]{1,32})?$"#,
-    ]
-    let zhPatterns = [
-        #"^(?:始终|总是|永久)允许.{0,16}$"#,
-        #"^(?:本会话|整个会话|本次会话|当前会话)(?:内|中)?(?:始终|全部)?允许.{0,12}$"#,
-        #"^允许(?:整个会话|本会话|本次会话|全部|所有).{0,12}$"#,
-    ]
 
     for raw in [title, desc] {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { continue }
         let tl = t.lowercased()
-        for pat in enPatterns {
+        for pat in GeminiUISelectors.permanentAllowEnPatterns {
             if let rx = try? NSRegularExpression(pattern: pat, options: []),
                rx.firstMatch(in: tl, range: NSRange(tl.startIndex..., in: tl)) != nil {
                 return true
             }
         }
-        for pat in zhPatterns {
+        for pat in GeminiUISelectors.permanentAllowZhPatterns {
             if let rx = try? NSRegularExpression(pattern: pat, options: []),
                rx.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil {
                 return true
@@ -611,22 +544,20 @@ func restoreDesktopSnapshot(_ snap: DesktopSnapshot, app: NSRunningApplication, 
 func startNewTaskExplicit(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
     var triggered = false
     // 若当前已处于空白新对话页（存在模式切换按钮且输入框为空），无需强求 New Chat 菜单再次生效
-    if axFind(mw, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil,
+    if axFind(mw, maxDepth: 15, pred: { axString($0, "AXIdentifier") == GeminiUISelectors.taskModeAssignButtonId }) != nil,
        let ta0 = findComposerTextArea(mw),
        case .empty = checkComposerDraftStrict(ta0) {
         triggered = true
     }
     if !triggered, let mb = axElementAttr(axApp, kAXMenuBarAttribute) {
-        let titles = Set(["发起新对话", "New Chat", "New chat"])
-        if let item = axFind(mb, maxDepth: 4, pred: { titles.contains(axString($0, kAXTitleAttribute)) }) {
+        if let item = axFind(mb, maxDepth: 4, pred: { GeminiUISelectors.newChatMenuTitles.contains(axString($0, kAXTitleAttribute)) }) {
             if axPress(item) == .success { triggered = true }
         }
     }
     if !triggered {
         if let btn = axFind(mw, maxDepth: 12, pred: { el in
             guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-            let d = axString(el, kAXDescriptionAttribute)
-            return d == "发起新对话" || d == "New chat" || d == "New Chat"
+            return GeminiUISelectors.newChatButtonDescriptions.contains(axString(el, kAXDescriptionAttribute))
         }) {
             if axPress(btn) == .success { triggered = true }
         }
@@ -634,12 +565,12 @@ func startNewTaskExplicit(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
     if !triggered { return false }
     let ready = waitUntil(timeoutSec: 5.0, intervalMs: 80) {
         guard let w = getMainWindow(axApp) else { return false }
-        return axFind(w, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
+        return axFind(w, maxDepth: 15, pred: { axString($0, "AXIdentifier") == GeminiUISelectors.taskModeAssignButtonId }) != nil
     }
     if !ready { return false }
     guard let curWin = getMainWindow(axApp) else { return false }
     if !isInTaskMode(curWin) {
-        if let taskBtn = axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+        if let taskBtn = axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == GeminiUISelectors.taskModeAssignButtonId }) {
             axPress(taskBtn)
         }
         guard waitUntil(timeoutSec: 4.0, intervalMs: 80, {

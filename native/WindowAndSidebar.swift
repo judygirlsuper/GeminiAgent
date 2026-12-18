@@ -191,57 +191,19 @@ func classifySidebarBadge(_ desc: String) -> ConversationBadge {
     let trimmed = desc.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return .none }
 
-    let seps = CharacterSet(charactersIn: "，,·|\n；;")
+    let seps = CharacterSet(charactersIn: GeminiUISelectors.badgeSeparators)
     let segments = trimmed
         .components(separatedBy: seps)
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         .filter { !$0.isEmpty }
     guard let lastSeg = segments.last else { return .none }
 
-    let pendingExact: Set<String> = [
-        "将在恢复联网后发送",
-        "等待发送",
-        "待发送",
-        "will send when back online",
-        "pending send",
-        "queued to send",
-    ]
-    let failedExact: Set<String> = [
-        "发送失败",
-        "任务失败",
-        "失败",
-        "failed",
-        "failed to send",
-        "task failed",
-        "could not complete",
-    ]
-    let attentionExact: Set<String> = [
-        "需要注意",
-        "需要确认",
-        "needs attention",
-        "requires attention",
-    ]
-    let inProgressExact: Set<String> = [
-        "进行中",
-        "正在生成",
-        "正在运行",
-        "in progress",
-        "running",
-        "working",
-        "generating",
-    ]
-    let unreadExact: Set<String> = [
-        "未读",
-        "有新消息",
-        "unread",
-    ]
-
     func exactBadge(for seg: String) -> ConversationBadge? {
-        if pendingExact.contains(seg) { return .pendingSend }
-        if failedExact.contains(seg) { return .failed }
-        if attentionExact.contains(seg) { return .needsAttention }
-        if inProgressExact.contains(seg) { return .inProgress }
-        if unreadExact.contains(seg) { return .unread }
+        if GeminiUISelectors.badgePendingExact.contains(seg) { return .pendingSend }
+        if GeminiUISelectors.badgeFailedExact.contains(seg) { return .failed }
+        if GeminiUISelectors.badgeAttentionExact.contains(seg) { return .needsAttention }
+        if GeminiUISelectors.badgeInProgressExact.contains(seg) { return .inProgress }
+        if GeminiUISelectors.badgeUnreadExact.contains(seg) { return .unread }
         return nil
     }
 
@@ -477,16 +439,22 @@ func selectConversationStrict(_ axApp: AXUIElement, convId: String, item: Sideba
 
 // MARK: - Composer & Folder Chip Locators
 
+func isComposerTextAreaMatch(description: String, help: String) -> Bool {
+    let lowDesc = description.lowercased()
+    return GeminiUISelectors.composerDescSubstrings.contains(where: { description.contains($0) }) ||
+           GeminiUISelectors.composerDescLowerSubstrings.contains(where: { lowDesc.contains($0) }) ||
+           GeminiUISelectors.composerHelpSubstrings.contains(where: { help.contains($0) })
+}
+
 func findComposerTextArea(_ mw: AXUIElement) -> AXUIElement? {
     let root = findContentContainer(mw) ?? mw
     let depth = (root === mw) ? 20 : 16
     return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXTextArea" else { return false }
-        let desc = axString(el, kAXDescriptionAttribute)
-        let help = axString(el, kAXHelpAttribute)
-        return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
-               desc.contains("Assign") || desc.contains("Ask") || desc.lowercased().contains("what's next") ||
-               help.contains("Gemini")
+        return isComposerTextAreaMatch(
+            description: axString(el, kAXDescriptionAttribute),
+            help: axString(el, kAXHelpAttribute)
+        )
     })
 }
 
@@ -497,25 +465,18 @@ func findSendButton(in container: AXUIElement, maxDepth: Int = 16) -> AXUIElemen
 /// 纯函数：判断给定 AXButton 属性是否匹配“停止生成”按钮（优先 AXIdentifier == "stop_button"，无标识符时仅匹配明确的停止生成文案，避免误点无关按钮）。
 func isStopButtonMatch(identifier: String, description: String = "", title: String = "") -> Bool {
     let ident = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-    if ident == "stop_button" {
+    if ident == GeminiUISelectors.stopButtonId {
         return true
     }
     if !ident.isEmpty {
         return false
     }
-    let exactStopLabels: Set<String> = [
-        "stop generating",
-        "stop response",
-        "停止生成",
-        "停止回答",
-        "停止响应",
-    ]
     let d = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if !d.isEmpty && exactStopLabels.contains(d) {
+    if !d.isEmpty && GeminiUISelectors.stopButtonExactLabels.contains(d) {
         return true
     }
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if !t.isEmpty && exactStopLabels.contains(t) {
+    if !t.isEmpty && GeminiUISelectors.stopButtonExactLabels.contains(t) {
         return true
     }
     return false
@@ -534,21 +495,145 @@ func hasStopButton(_ mw: AXUIElement) -> Bool {
     }) != nil
 }
 
+func isFolderButtonDescription(_ desc: String) -> Bool {
+    return GeminiUISelectors.folderButtonDescriptions.contains(desc)
+}
+
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
     let root = findContentContainer(mw) ?? mw
     let depth = (root === mw) ? 16 : 14
     return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-        let d = axString(el, kAXDescriptionAttribute)
-        return d == "文件夹" || d == "Folders" || d == "Folder"
+        return isFolderButtonDescription(axString(el, kAXDescriptionAttribute))
     })
+}
+
+func isRemoveFolderButtonMatch(description: String, help: String) -> Bool {
+    return GeminiUISelectors.removeFolderHelpExact.contains(help) ||
+           (description == GeminiUISelectors.removeFolderDescExact && help.contains(GeminiUISelectors.removeFolderHelpFallbackSubstring))
 }
 
 func isRemoveFolderButton(_ el: AXUIElement) -> Bool {
     guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-    let h = axString(el, kAXHelpAttribute)
-    let d = axString(el, kAXDescriptionAttribute)
-    return h == "移除此选择" || h == "Remove this selection" || (d == "移除" && h.contains("选择"))
+    return isRemoveFolderButtonMatch(
+        description: axString(el, kAXDescriptionAttribute),
+        help: axString(el, kAXHelpAttribute)
+    )
+}
+
+// MARK: - Optional Read-Only UI Model Name Extraction
+
+func sanitizeModelName(_ raw: String) -> String? {
+    let scalars = raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }.joined()
+    let collapsed = scalars
+        .components(separatedBy: .whitespacesAndNewlines)
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+    guard !collapsed.isEmpty else { return nil }
+    let trimmed = collapsed.count <= 64 ? collapsed : String(collapsed.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
+private func stripModelLabelPrefix(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    for prefix in ["Model:", "Model：", "模型:", "模型："] {
+        if s.lowercased().hasPrefix(prefix.lowercased()) {
+            s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    return s
+}
+
+/// 纯函数：从单个只读控件属性中提取当前界面模型名（返回优先级 1~3 与规范化模型名；无法识别时返回 nil）。
+func extractModelNameFromControl(
+    role: String,
+    identifier: String,
+    title: String,
+    desc: String,
+    value: String,
+    help: String
+) -> (priority: Int, name: String)? {
+    guard GeminiUISelectors.modelControlRoles.contains(role) else { return nil }
+    let idTrim = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+    let idLow = idTrim.lowercased()
+    if idTrim == "send_button" || idTrim == GeminiUISelectors.stopButtonId ||
+       idTrim == "sidebar_toggle" || idTrim == GeminiUISelectors.taskModeAssignButtonId ||
+       idTrim.hasPrefix("sidebar.conversation.") {
+        return nil
+    }
+    if isFolderButtonDescription(desc) || isRemoveFolderButtonMatch(description: desc, help: help) ||
+       isModalCancelButton(id: idTrim, title: title, desc: desc) ||
+       isModalConfirmButton(id: idTrim, title: title, desc: desc) {
+        return nil
+    }
+
+    let combinedLow = "\(idTrim) \(title) \(desc) \(value) \(help)".lowercased()
+    if GeminiUISelectors.modelControlExcludedSubstrings.contains(where: { combinedLow.contains($0) }) {
+        return nil
+    }
+
+    func firstCleanCandidate() -> String? {
+        for raw in [title, value, desc] {
+            guard let cleaned = sanitizeModelName(stripModelLabelPrefix(raw)) else { continue }
+            if GeminiUISelectors.modelControlGenericLabels.contains(cleaned.lowercased()) { continue }
+            return cleaned
+        }
+        return nil
+    }
+
+    if !idLow.isEmpty && GeminiUISelectors.modelControlIdSubstrings.contains(where: { idLow.contains($0) }) {
+        if let name = firstCleanCandidate() {
+            return (1, name)
+        }
+    }
+
+    let hintLow = "\(desc) \(help)".lowercased()
+    if GeminiUISelectors.modelControlHintSubstrings.contains(where: { hintLow.contains($0) }) {
+        if let name = firstCleanCandidate() {
+            return (2, name)
+        }
+    }
+
+    for raw in [title, value, desc] {
+        guard let cleaned = sanitizeModelName(stripModelLabelPrefix(raw)) else { continue }
+        if GeminiUISelectors.modelControlGenericLabels.contains(cleaned.lowercased()) { continue }
+        for pat in GeminiUISelectors.modelLabelPatterns {
+            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+               rx.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) != nil {
+                return (3, cleaned)
+            }
+        }
+    }
+    return nil
+}
+
+/// 只读探测当前界面展示的模型名；绝不点击、绝不失败，读不到返回 nil。
+func detectCurrentModelNameReadOnly(_ mw: AXUIElement) -> String? {
+    let root = findContentContainer(mw) ?? mw
+    let depth = (root === mw) ? 18 : 16
+    var controls: [AXUIElement] = []
+    axFindAll(root, maxDepth: depth, pred: { el in
+        GeminiUISelectors.modelControlRoles.contains(axString(el, kAXRoleAttribute))
+    }, out: &controls)
+
+    var best: (priority: Int, name: String)? = nil
+    for el in controls {
+        let hit = extractModelNameFromControl(
+            role: axString(el, kAXRoleAttribute),
+            identifier: axString(el, "AXIdentifier"),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute),
+            value: axString(el, kAXValueAttribute),
+            help: axString(el, kAXHelpAttribute)
+        )
+        if let h = hit {
+            if best == nil || h.priority < best!.priority {
+                best = h
+                if h.priority == 1 { break }
+            }
+        }
+    }
+    return best?.name
 }
 
 func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
@@ -728,13 +813,13 @@ func sidebarDescMatchesTitle(_ desc: String, expectedTitle: String) -> Bool {
 /// 纯函数：判断按钮是否为模态弹窗的取消/关闭按钮（仅执行安全非破坏性退出）。
 func isModalCancelButton(id: String, title: String, desc: String) -> Bool {
     let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    if cleanId == "tab_stop_Cancel" || cleanId == "tab_stop_取消" || cleanId.lowercased() == "tab_stop_cancel" {
+    if GeminiUISelectors.modalCancelExactIds.contains(cleanId) ||
+       GeminiUISelectors.modalCancelLowerIds.contains(cleanId.lowercased()) {
         return true
     }
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let cancelLabels: Set<String> = ["cancel", "close", "dismiss", "取消", "关闭"]
-    return cancelLabels.contains(t) || cancelLabels.contains(d)
+    return GeminiUISelectors.modalCancelLabels.contains(t) || GeminiUISelectors.modalCancelLabels.contains(d)
 }
 
 /// 纯函数：判断按钮是否为重命名模态弹窗的确认提交按钮（严格排斥删除/取消按钮）。
@@ -743,30 +828,23 @@ func isModalConfirmButton(id: String, title: String, desc: String) -> Bool {
         return false
     }
     let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    if cleanId == "tab_stop_Confirm" || cleanId == "tab_stop_确认" || cleanId.lowercased() == "tab_stop_confirm" {
+    if GeminiUISelectors.modalConfirmExactIds.contains(cleanId) ||
+       GeminiUISelectors.modalConfirmLowerIds.contains(cleanId.lowercased()) {
         return true
     }
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if t.contains("delete") || d.contains("delete") || t.contains("remove") || d.contains("remove") ||
-       t.contains("删除") || d.contains("删除") || t.contains("移除") || d.contains("移除") {
+    if GeminiUISelectors.modalConfirmForbiddenSubstrings.contains(where: { t.contains($0) || d.contains($0) }) {
         return false
     }
-    let allowed: Set<String> = ["confirm", "rename", "ok", "save", "确认", "确定", "重命名", "保存"]
-    return allowed.contains(t) || allowed.contains(d)
+    return GeminiUISelectors.modalConfirmAllowedLabels.contains(t) || GeminiUISelectors.modalConfirmAllowedLabels.contains(d)
 }
 
 /// 纯函数：判断文本是否属于 Gemini.app 的 “Rename this chat / 重命名对话” 弹窗。
 func isRenameModalText(_ text: String) -> Bool {
     let low = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if low.isEmpty { return false }
-    return low.contains("rename this chat") ||
-           low.contains("rename chat") ||
-           low.contains("rename conversation") ||
-           low.contains("rename") ||
-           low.contains("重命名此对话") ||
-           low.contains("重命名对话") ||
-           low.contains("重命名")
+    return GeminiUISelectors.renameModalLowerSubstrings.contains(where: { low.contains($0) })
 }
 
 private func isCancelButtonElement(_ el: AXUIElement) -> Bool {

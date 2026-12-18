@@ -22,6 +22,7 @@ NATIVE_DIR = PACKAGE_ROOT / "native"
 DEFAULT_HELPER_BIN = PACKAGE_ROOT / "bin" / "gemini-agent-ax"
 SWIFT_SOURCES = (
     "Models.swift",
+    "UISelectors.swift",
     "AccountAndFolders.swift",
     "AXCore.swift",
     "WindowAndSidebar.swift",

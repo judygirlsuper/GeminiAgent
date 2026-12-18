@@ -579,6 +579,54 @@ func dispatchCommand() -> JSONResult {
             failures.append("rename_menu_no_retry_when_modal_present")
         }
 
+        // 12. UISelectors 常量表版本号与全量中英文案/控件标识一致性自检
+        if GeminiUISelectors.version.isEmpty || GeminiUISelectors.targetAppVersion.isEmpty {
+            failures.append("ui_selectors_version_nonempty")
+        }
+        if !isComposerTextAreaMatch(description: "分配任务给 Gemini", help: "") ||
+           !isComposerTextAreaMatch(description: "What's next?", help: "") ||
+           !isComposerTextAreaMatch(description: "", help: "Gemini input") ||
+           isComposerTextAreaMatch(description: "普通文本框", help: "Other") {
+            failures.append("ui_selectors_composer_match")
+        }
+        if !isFolderButtonDescription("文件夹") || !isFolderButtonDescription("Folders") || !isFolderButtonDescription("Folder") ||
+           isFolderButtonDescription("Files") {
+            failures.append("ui_selectors_folder_button_match")
+        }
+        if !isRemoveFolderButtonMatch(description: "", help: "移除此选择") ||
+           !isRemoveFolderButtonMatch(description: "", help: "Remove this selection") ||
+           !isRemoveFolderButtonMatch(description: "移除", help: "移除当前选择") ||
+           isRemoveFolderButtonMatch(description: "移除", help: "删除文件") {
+            failures.append("ui_selectors_remove_folder_match")
+        }
+        if extractToolConfirmationName("要运行“run_command”吗？") != "run_command" ||
+           extractToolConfirmationName("Do you want to run \"read_file\"?") != "read_file" ||
+           extractToolConfirmationName("普通提示文本") != nil {
+            failures.append("ui_selectors_tool_confirm_extract")
+        }
+        if GeminiUISelectors.taskModeAssignButtonId != "chat-input-mode-assign" ||
+           !GeminiUISelectors.newChatMenuTitles.contains("发起新对话") ||
+           !GeminiUISelectors.newChatMenuTitles.contains("New Chat") {
+            failures.append("ui_selectors_new_task_constants")
+        }
+
+        // 13. 可选只读界面模型名提取（有值时正确提取，无关控件或升级按钮返回 nil）
+        if extractModelNameFromControl(role: "AXButton", identifier: "model_picker", title: "2.5 Pro", desc: "", value: "", help: "")?.name != "2.5 Pro" {
+            failures.append("model_extract_by_id")
+        }
+        if extractModelNameFromControl(role: "AXPopUpButton", identifier: "", title: "Gemini 2.5 Flash", desc: "模型选择", value: "", help: "")?.name != "Gemini 2.5 Flash" {
+            failures.append("model_extract_by_hint")
+        }
+        if extractModelNameFromControl(role: "AXButton", identifier: "", title: "Thinking", desc: "", value: "", help: "")?.name != "Thinking" {
+            failures.append("model_extract_by_label")
+        }
+        if extractModelNameFromControl(role: "AXButton", identifier: "", title: "Upgrade to Pro", desc: "", value: "", help: "") != nil ||
+           extractModelNameFromControl(role: "AXButton", identifier: "model_picker", title: "Select model", desc: "", value: "", help: "") != nil ||
+           extractModelNameFromControl(role: "AXStaticText", identifier: "model_picker", title: "2.5 Pro", desc: "", value: "", help: "") != nil ||
+           extractModelNameFromControl(role: "AXButton", identifier: "send_button", title: "Pro", desc: "", value: "", help: "") != nil {
+            failures.append("model_extract_reject_non_model")
+        }
+
         let passed = failures.isEmpty
         return JSONResult(
             ok: passed,
@@ -1155,6 +1203,8 @@ func dispatchCommand() -> JSONResult {
             )
         }
 
+        let detectedModelName = detectCurrentModelNameReadOnly(mwNow)
+
         let sub = submitPromptStrict(
             axApp,
             convId: convId,
@@ -1182,6 +1232,7 @@ func dispatchCommand() -> JSONResult {
             submission_state: sub.state.rawValue,
             draft_protected: sub.draftProtected,
             draft_len: sub.draftLen > 0 ? sub.draftLen : nil,
+            ui_model_name: detectedModelName,
             elapsed_ms: elapsedMs()
         )
     }

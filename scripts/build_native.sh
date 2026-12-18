@@ -28,6 +28,7 @@ swiftc -O \
   -framework ApplicationServices \
   -lsqlite3 \
   "$NATIVE_DIR/Models.swift" \
+  "$NATIVE_DIR/UISelectors.swift" \
   "$NATIVE_DIR/AccountAndFolders.swift" \
   "$NATIVE_DIR/AXCore.swift" \
   "$NATIVE_DIR/WindowAndSidebar.swift" \

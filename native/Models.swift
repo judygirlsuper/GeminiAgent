@@ -88,6 +88,7 @@ struct JSONResult: Codable {
     var waiting_tool_name: String?
     var tool_allowed: String?
     var backup_skipped: Bool?
+    var ui_model_name: String?
 
     var desktop_restored: Bool?
     var restore_steps: [String]?
