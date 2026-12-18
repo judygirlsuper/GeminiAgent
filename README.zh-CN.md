@@ -4,7 +4,7 @@
 
 将 macOS 原生 `/Applications/Gemini.app`（任务模式）封装为 **严格零弹窗（`strict-background`）、独立本地守护进程托管、SQLite WAL 状态中枢、可选 Git Worktree 写隔离与异步并发 MCP Server** 的个人后台子代理引擎，可供 Antigravity、Claude Code、Codex、Cursor 等本机 AI 宿主直接调用。
 
-> **定位声明**：本项目仅供个人在自有 macOS 设备上合规辅助开发使用；零第三方 Python 依赖（兼容 macOS 自带 Python 3.9+），**不抓包、不反代、不读取或修改 `Gemini.app` 认证凭据与加密消息正文、绝不写入 `Gemini.app` 私有数据库**。
+> **定位声明**：本项目仅供个人在自有 macOS 设备上合规辅助开发使用；零第三方 Python 依赖（兼容 macOS 自带 Python 3.9+），**不抓包、不反代、不读取或修改 `Gemini.app` 认证凭据与加密消息正文、绝不写入 `Gemini.app` 私有数据库**。程序仅对 3 个本地 `Gemini.app` 元数据文件做**只读**查询（已授权文件夹书签、当前账号别名、以及建槽消歧时的会话创建时间，详见第五节第 4 条）。
 
 ---
 
@@ -80,17 +80,14 @@ python3 -m gemini_agent.cli setup-agent --agent claude --uninstall --json
 
 ```bash
 # 方式 A：作为 Magpie Tools 插件安装（通过 /mcp/magpie/tools 提供工具）
+# 也可直接在 Magpie 桌面端进入 Plugins → Discover → Unofficial, on GitHub 搜索 GeminiAgent 一键安装
 magpie plugin add github:judygirlsuper/GeminiAgent
-# 若已上架 magpie-community Discover 市场后，也可直接安装：
-# magpie plugin add @magpie-community/tools-gemini-agent
 
 # 接入 Claude Code（一次性将 Magpie 工具端点加入用户级 HTTP MCP）：
 claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
 
 # 推荐开启按需建槽（allowPreparePool）或新项目首单自动建槽（autoPrepareSlot）：
-# （通过 github:... 安装时插件名为 gemini-app-subagent；从 Discover 市场安装时为 @magpie-community/tools-gemini-agent）
 magpie plugin options gemini-app-subagent '{"allowPreparePool": true, "autoPrepareSlot": true}'
-# magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
 
 # 方式 B：导入到 Magpie Library（完整保留 stdio MCP + 编排 Skill + gemini-worker 子代理）
 magpie library plugin import judygirlsuper/GeminiAgent
@@ -100,11 +97,11 @@ magpie library project plugin on . gemini-agent
 ```
 
 > **方式 A 与方式 B 核心区别（Claude Code 用户必看）**：
-> - **方式 A（`tools` 插件）**：精简轻量，暴露 9 个适配 55s 超时的工具（`submit` / `submit_followup` / `get_task` 均支持 `wait_seconds` 0..30s 短等待直返结果与优雅降级异步；`manage_pool` 支持零终端查看槽位、解除隔离与重置熔断器），**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
+> - **方式 A（`tools` 插件）**：精简轻量，暴露 9 个适配 55s 超时的工具（`submit` / `submit_followup` / `get_task` 均支持 `wait_seconds` 0..30s 短等待直返结果与优雅降级异步；`manage_pool` 支持零终端查看槽位、解除隔离与重置熔断器），**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理，且**绝不会调用** `gemini_agent/setup_agent.py`（该脚本仅限手动命令行 `setup-agent` 使用）；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
 > - **30 秒首次验证三步法（方式 A）**：① 调用 `capabilities`，按 `next_steps` 为 `Magpie.app` 开启辅助功能权限并保持 `Gemini.app` 左侧边栏展开；② 在 `Gemini.app` 中关联一次工作区父目录（如 `~/Projects`）；③ 让 AI 调用 `submit(..., wait_seconds=25)` 跑一次只读验证。
 > - **方式 B（Library 插件）**：完整包含 stdio MCP + Skill + `gemini-worker`（含同步 `dispatch` / `followup`），日常生产力最全。
 
-在 Magpie 桌面端界面中，也可以进入 **Library › Claude plugins**，直接粘贴 `judygirlsuper/GeminiAgent`（或完整 GitHub 仓库地址）一键安装并在线拉取更新。
+在 Magpie 桌面端界面中，方式 A 可直接从 **Plugins › Discover › Unofficial, on GitHub** 搜索 `GeminiAgent` 安装；方式 B 可进入 **Library › Claude plugins** 粘贴 `judygirlsuper/GeminiAgent` 一键安装并拉取更新。
 
 > **防冲突提示**：如果此前已经用 `setup-agent` 给宿主写入过手动配置，改由 Magpie 统一管理前建议先执行 `setup-agent --agent <宿主> --uninstall` 清理旧配置。
 
@@ -237,10 +234,14 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
 3. **Git Worktree 不是安全沙箱**
    - `--isolation worktree` 仅用于隔离**并发文件写冲突**，方便导出干净补丁和随时丢弃；由于 `Gemini.app` 对整个已授权父目录拥有访问权限，Worktree **不能**替代操作系统级文件隔离。
    - 切勿在默认配置下放行写/执行类工具的自动确认；执行写任务或不可信仓库审计时，务必保持默认 `manual` 人工确认模式。
-4. **隐私与凭据安全边界**
+4. **隐私、本地只读数据披露与凭据安全边界**
+   - **对 `Gemini.app` 本地文件的只读访问**：为校验已授权文件夹、防止多账号串号以及建槽时区分新旧会话，原生助手仅**只读**访问以下 3 个本地文件（绝不写入修改，绝不读取认证凭据或加密消息正文）：
+     - `~/Library/Preferences/com.google.GeminiMacOS.plist`（只读解析已授权文件夹书签）
+     - `~/Library/Application Support/com.google.GeminiMacOS/account_config`（只读解析当前激活账号别名）
+     - `~/Library/Caches/com.google.GeminiMacOS/Gemini/<account>/ChatInfo2.store`（仅在 `prepare-pool` 建槽出现多个候选会话时，先复制到 `0700` 临时私密目录再只读查询会话创建时间，用于排除历史会话干扰）
    - 所有实际派发的任务都会在 `Gemini.app` 对应的专属槽位会话中留下短指针指令、工具调用卡片和模型回复记录。
    - **严禁**在 `brief_text`、任务书或提示词中包含 API Key、密码、私钥、Token 或机密业务凭据。
-   - 私有状态目录（`~/Library/Application Support/gemini-agent/state`）会持久化任务元数据与不可变结果快照（权限 `0700`/`0600`），请妥善保护本机磁盘与用户账户安全。
+   - 私有状态目录（`~/Library/Application Support/gemini-agent/state`）会持久化任务元数据、编译后的原生助手、`swiftc` 模块缓存与不可变结果快照（权限 `0700`/`0600`），请妥善保护本机磁盘与用户账户安全。
 5. **异常隔离态（`quarantined`）处置原则**
    - 当任务出现 `submission_unknown`、`pendingSend` 或取消后无法确认停止时，系统会自动隔离对应槽位以防重复执行或覆盖上下文。
    - 请先打开 `Gemini.app` 肉眼确认该会话确实已经完全停止且无异常草稿，再执行 `pool-reset-quarantine` 手动解除隔离。

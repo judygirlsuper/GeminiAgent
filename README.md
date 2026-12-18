@@ -4,7 +4,7 @@
 
 Turn the native macOS `/Applications/Gemini.app` (Task Mode) into a **strict zero-popup (`strict-background`) personal background subagent engine** — backed by an independent local supervisor daemon, SQLite WAL state store, optional Git worktree write isolation, and an async concurrent MCP server ready for Antigravity, Claude Code, Codex, Cursor, and other local AI hosts.
 
-> **Scope & Compliance**: Intended strictly for personal, compliant development assistance on your own macOS machine. Zero third-party Python dependencies (compatible with macOS system Python 3.9+); **no traffic interception, no MITM proxying, no reading/modifying `Gemini.app` credentials or encrypted message bodies, and never writes to `Gemini.app` private databases**.
+> **Scope & Compliance**: Intended strictly for personal, compliant development assistance on your own macOS machine. Zero third-party Python dependencies (compatible with macOS system Python 3.9+); **no traffic interception, no MITM proxying, no reading/modifying `Gemini.app` credentials or encrypted message bodies, and never writes to `Gemini.app` private databases**. It performs **read-only** lookups of three local `Gemini.app` metadata files (authorized folder bookmarks, active account alias, and slot-creation timestamps during `prepare-pool` disambiguation; see Section 5.4).
 
 ---
 
@@ -80,17 +80,14 @@ Each host receives a stable `GEMINI_AGENT_CALLER_ID` (such as `mcp_antigravity` 
 
 ```bash
 # Option A: Install as a Magpie Tools plugin (serves tools via /mcp/magpie/tools)
+# You can also install directly from Magpie UI: Plugins → Discover → Unofficial, on GitHub
 magpie plugin add github:judygirlsuper/GeminiAgent
-# Or once listed in magpie-community Discover:
-# magpie plugin add @magpie-community/tools-gemini-agent
 
 # Wire Magpie's /mcp/magpie/tools endpoint into Claude Code (one-time)
 claude mcp add -s user --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools
 
 # Recommended: allow slot initialization (`allowPreparePool`) or auto-create the first slot (`autoPrepareSlot`)
-# (Use `gemini-app-subagent` when installed via `github:...`, or `@magpie-community/tools-gemini-agent` from Discover)
 magpie plugin options gemini-app-subagent '{"allowPreparePool": true, "autoPrepareSlot": true}'
-# magpie plugin options @magpie-community/tools-gemini-agent '{"allowPreparePool": true, "autoPrepareSlot": true}'
 
 # Option B: Import into Magpie Library (distributes stdio MCP + Skill + gemini-worker Subagent together)
 magpie library plugin import judygirlsuper/GeminiAgent
@@ -100,11 +97,11 @@ magpie library project plugin on . gemini-agent
 ```
 
 > **Option A vs Option B (important for Claude Code users)**:
-> - **Option A (`tools` plugin)** exposes 9 55s-safe tools (`submit`, `submit_followup`, `get_task`, `get_result`, `cancel`, `capabilities`, `status`, `manage_pool`, and opt-in `prepare_pool`) to any HTTP MCP client. Pass `wait_seconds=25` on `submit` / `submit_followup` / `get_task` for single-call quick results with seamless async fallback, and use `manage_pool` for zero-CLI pool inspection, unquarantine, and circuit-breaker resets. It **does not** install the `gemini-app-subagent` skill or `gemini-worker` subagent, and requires granting macOS Accessibility permission to **`Magpie.app`** (`System Settings -> Privacy & Security -> Accessibility`).
+> - **Option A (`tools` plugin)** exposes 9 55s-safe tools (`submit`, `submit_followup`, `get_task`, `get_result`, `cancel`, `capabilities`, `status`, `manage_pool`, and opt-in `prepare_pool`) to any HTTP MCP client. Pass `wait_seconds=25` on `submit` / `submit_followup` / `get_task` for single-call quick results with seamless async fallback, and use `manage_pool` for zero-CLI pool inspection, unquarantine, and circuit-breaker resets. It **does not** install the `gemini-app-subagent` skill or `gemini-worker` subagent, never invokes `gemini_agent/setup_agent.py` (which is strictly for manual CLI `setup-agent` usage), and requires granting macOS Accessibility permission to **`Magpie.app`** (`System Settings -> Privacy & Security -> Accessibility`).
 > - **30-Second First-Run Checklist (Option A)**: ① Run `capabilities` and follow `next_steps` to grant Accessibility to `Magpie.app` and keep `Gemini.app`'s sidebar expanded; ② Connect a parent workspace folder (e.g. `~/Projects`) in `Gemini.app`; ③ Ask your agent to call `submit(..., wait_seconds=25)` for a read-only check.
 > - **Option B (`Library` plugin)** gives Claude Code the full stdio MCP + `gemini-app-subagent` skill + `gemini-worker` subagent (including synchronous `dispatch` / `followup`).
 
-In the Magpie desktop UI, open **Library › Claude plugins** and paste `judygirlsuper/GeminiAgent` (or `https://github.com/judygirlsuper/GeminiAgent`) to install and check updates with one click.
+In the Magpie desktop UI, you can install Option A from **Plugins › Discover › Unofficial, on GitHub** (search `GeminiAgent`), or install Option B under **Library › Claude plugins** by pasting `judygirlsuper/GeminiAgent`.
 
 > **Avoid duplicate registration**: If you previously ran `setup-agent` manually, run `setup-agent --agent <host> --uninstall` before enabling the same host via Magpie.
 
@@ -234,10 +231,14 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
    - Relies on macOS `Gemini.app` SwiftUI Accessibility tree identifiers and structure (verified live on `Gemini.app` v1.153). Future client redesigns may break AX selectors and trigger fail-closed errors until updated under `native/`.
 3. **Git Worktree Is Not a Security Sandbox**
    - `--isolation worktree` isolates **concurrent file writes** and produces clean reviewable patches, but `Gemini.app` still holds access to the connected parent folder. Always keep the default `manual` tool approval policy when auditing untrusted repositories or running write tasks.
-4. **Privacy & Credential Hygiene**
+4. **Privacy, Local Data Reads & Credential Hygiene**
+   - **Read-Only `Gemini.app` Local Metadata**: To verify authorized folders, prevent cross-account mix-ups, and disambiguate newly created slots without modifying `Gemini.app`, the native helper performs read-only reads on three local files (never writing to them and never reading auth credentials or encrypted message bodies):
+     - `~/Library/Preferences/com.google.GeminiMacOS.plist` (authorized folder bookmarks)
+     - `~/Library/Application Support/com.google.GeminiMacOS/account_config` (active account alias)
+     - `~/Library/Caches/com.google.GeminiMacOS/Gemini/<account>/ChatInfo2.store` (copied to a private `0700` temp directory and opened read-only solely to read conversation creation timestamps when multiple sidebar items appear during `prepare-pool`)
    - Every dispatched task leaves short pointer prompts, tool cards, and model responses inside the dedicated `Gemini.app` slot conversation.
    - **Never** include API keys, passwords, private keys, tokens, or confidential credentials in `brief_text`.
-   - Protect your macOS user account and `~/Library/Application Support/gemini-agent/state` (`0700`/`0600`), which stores task metadata and immutable result snapshots.
+   - Protect your macOS user account and `~/Library/Application Support/gemini-agent/state` (`0700`/`0600`), which stores task metadata, compiled native helper binaries, `swiftc` module cache, and immutable result snapshots.
 5. **Handling `quarantined` Slots**
    - Slots transition to `quarantined` on `submission_unknown`, `pendingSend`, or unverified stop states to prevent duplicate execution. Visually confirm inside `Gemini.app` that the conversation is completely idle and clear before running `pool-reset-quarantine`.
 

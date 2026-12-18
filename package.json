@@ -36,6 +36,11 @@
   },
   "homepage": "https://github.com/judygirlsuper/GeminiAgent",
   "magpie": {
+    "name": "GeminiAgent (Gemini.app Subagent)",
+    "summary": {
+      "en": "Strict-background macOS Gemini.app Task Mode subagent tools for every Magpie agent (local daemon, Git worktree isolation).",
+      "zh": "将 macOS Gemini.app 任务模式封装为严格零弹窗的后台子代理工具（独立守护进程、可选 Git Worktree 写隔离）。"
+    },
     "options": {
       "allowPreparePool": false,
       "autoPrepareSlot": false
