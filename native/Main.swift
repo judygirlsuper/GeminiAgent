@@ -542,6 +542,43 @@ func dispatchCommand() -> JSONResult {
             failures.append("modal_confirm_btn_reject_delete_or_cancel")
         }
 
+        // 11. Rename 弹窗状态分类、迟开/半水合保护、菜单重试与精准清理（严禁放宽 textField+confirmBtn 门禁或误关无关弹窗）
+        let completeRenameSnap = RenameModalSnapshot(kind: "rename_chat", hasTextField: true, hasConfirmBtn: true, hasCancelBtn: true)
+        let openingNoTfSnap = RenameModalSnapshot(kind: "rename_chat", hasTextField: false, hasConfirmBtn: true, hasCancelBtn: true)
+        let openingNoConfirmSnap = RenameModalSnapshot(kind: "rename_chat", hasTextField: true, hasConfirmBtn: false, hasCancelBtn: true)
+        let otherSheetSnap = RenameModalSnapshot(kind: "modal_sheet", hasTextField: true, hasConfirmBtn: true, hasCancelBtn: true)
+
+        if classifyRenameModalSnapshots([completeRenameSnap]) != .complete {
+            failures.append("rename_wait_complete_match")
+        }
+        if classifyRenameModalSnapshots([openingNoTfSnap]) != .openingRename ||
+           classifyRenameModalSnapshots([openingNoConfirmSnap]) != .openingRename {
+            failures.append("rename_wait_opening_must_not_be_complete")
+        }
+        if classifyRenameModalSnapshots([otherSheetSnap]) != .absent ||
+           classifyRenameModalSnapshots([]) != .absent {
+            failures.append("rename_wait_other_or_empty_is_absent")
+        }
+        if selectRenameModalCleanupIndex([completeRenameSnap]) != nil {
+            failures.append("rename_cleanup_must_not_cancel_complete_modal")
+        }
+        if selectRenameModalCleanupIndex([otherSheetSnap]) != nil {
+            failures.append("rename_cleanup_must_not_cancel_other_sheet")
+        }
+        if selectRenameModalCleanupIndex([otherSheetSnap, openingNoTfSnap]) != 1 {
+            failures.append("rename_cleanup_targets_only_confirmed_rename_chat")
+        }
+        if !shouldRetryRenameMenuOpen(attempt: 0, maxAttempts: 2, outcome: .absent) {
+            failures.append("rename_menu_retry_on_first_absent")
+        }
+        if shouldRetryRenameMenuOpen(attempt: 1, maxAttempts: 2, outcome: .absent) {
+            failures.append("rename_menu_retry_bounded")
+        }
+        if shouldRetryRenameMenuOpen(attempt: 0, maxAttempts: 2, outcome: .openingRename) ||
+           shouldRetryRenameMenuOpen(attempt: 0, maxAttempts: 2, outcome: .complete) {
+            failures.append("rename_menu_no_retry_when_modal_present")
+        }
+
         let passed = failures.isEmpty
         return JSONResult(
             ok: passed,
@@ -1505,14 +1542,24 @@ func dispatchCommand() -> JSONResult {
         }
 
         usleep(350_000)
+        var idleStableStreak = 0
         let idleReady = waitUntil(timeoutSec: 25.0, intervalMs: 250) {
             guard let w3 = getMainWindow(axApp),
                   let cur = findSidebarConversationById(w3, convId: newConvId),
-                  isElementOrRowSelected(cur.element) else { return false }
-            if !isStableStoppedBadge(cur.badge) || cur.badge == .failed {
+                  isElementOrRowSelected(cur.element) else {
+                idleStableStreak = 0
                 return false
             }
-            return hasStopButtonStrict(w3) == false
+            if !isStableStoppedBadge(cur.badge) || cur.badge == .failed {
+                idleStableStreak = 0
+                return false
+            }
+            guard hasStopButtonStrict(w3) == false else {
+                idleStableStreak = 0
+                return false
+            }
+            idleStableStreak += 1
+            return idleStableStreak >= 2
         }
         guard idleReady else {
             return JSONResult(
@@ -1529,7 +1576,8 @@ func dispatchCommand() -> JSONResult {
         }
 
         // 在同一次 explicit-setup 维护窗口内尝试精确重命名侧边栏会话；若 UI 改版失败则安全降级不阻断建槽，且确保不残留弹窗！
-        let renameSnap = captureDesktopSnapshot(app: app, mw: mw)
+        let mwForRename = getMainWindow(axApp) ?? mw
+        let renameSnap = captureDesktopSnapshot(app: app, mw: mwForRename)
         let renameRes = renameConversationExplicit(axApp, app: app, convId: newConvId, title: targetSlotName)
         let renameRestore = restoreDesktopSnapshot(renameSnap, app: app, axApp: axApp)
         let allRestoreSteps = restoreSteps + renameRestore

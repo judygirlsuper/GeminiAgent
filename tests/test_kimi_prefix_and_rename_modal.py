@@ -440,6 +440,77 @@ class TestRenameModalRecoveryAsync(unittest.IsolatedAsyncioTestCase):
             finally:
                 await sched_deg.shutdown()
 
+    async def test_prepare_pool_incomplete_rename_modal_non_blocking_and_followup_rename_slot(self) -> None:
+        """覆盖 prepare-pool --host gb 遭遇不完整弹窗（cleanup=dismissed_rename_chat_via_cancel_button / cleanup=none）时建槽不阻断，且后续 rename-slot 可修复。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            proj_skills = tmp_path / "skills"
+            proj_ga = tmp_path / "GeminiAgent"
+            proj_skills.mkdir()
+            proj_ga.mkdir()
+            cfg = AgentConfig.load(str(tmp_path / "state"))
+            store = StateStore(cfg.db_path)
+
+            class _IncompleteModalAX(_StubAXModalState):
+                def __init__(self, mount_dir: str) -> None:
+                    super().__init__(mount_dir, rename_succeeds=True)
+                    self._prep_idx = 0
+
+                def prepare_slot(self, *, mount_dir: str, project_dir: str, slot_name: str = "") -> tuple[int, dict[str, Any]]:
+                    self.seen_slot_names.append(slot_name)
+                    self._prep_idx += 1
+                    if self._prep_idx == 1:
+                        return 0, {
+                            "ok": True,
+                            "conv_id": "sidebar.conversation.c_6798f09dc207d59d",
+                            "display_name": "技能专属后台槽位初始化",
+                            "sidebar_desc": "技能专属后台槽位初始化",
+                            "renamed": False,
+                            "rename_warning": "点击重命名菜单后未检测到完整的 Rename 输入弹窗（cleanup=dismissed_rename_chat_via_cancel_button）",
+                            "modal_dismissed": True,
+                            "modal_diagnostic": "dismissed_rename_chat_via_cancel_button",
+                        }
+                    return 0, {
+                        "ok": True,
+                        "conv_id": "sidebar.conversation.c_f70a1dc8eb45c2f6",
+                        "display_name": "GeminiAgent 后台任务初始化",
+                        "sidebar_desc": "GeminiAgent 后台任务初始化",
+                        "renamed": False,
+                        "rename_warning": "点击重命名菜单后未检测到完整的 Rename 输入弹窗（cleanup=none）",
+                    }
+
+            ax = _IncompleteModalAX(str(tmp_path.resolve()))
+            sched = TaskScheduler(cfg, store=store, ax_client=ax)  # type: ignore[arg-type]
+            try:
+                r1 = await sched.prepare_pool(project_dir=str(proj_skills), count=1, host_override="gb")
+                self.assertTrue(r1["ok"])
+                c1 = r1["created"][0]
+                self.assertEqual(ax.seen_slot_names[0], "[GA-GB] skills")
+                self.assertFalse(c1["renamed"])
+                self.assertEqual(c1["display_name"], "技能专属后台槽位初始化")
+                self.assertIn("dismissed_rename_chat_via_cancel_button", c1["rename_warning"])
+
+                r2 = await sched.prepare_pool(project_dir=str(proj_ga), count=1, host_override="gb")
+                self.assertTrue(r2["ok"])
+                c2 = r2["created"][0]
+                self.assertEqual(ax.seen_slot_names[1], "[GA-GB] GeminiAgent")
+                self.assertFalse(c2["renamed"])
+                self.assertEqual(c2["display_name"], "GeminiAgent 后台任务初始化")
+                self.assertIn("cleanup=none", c2["rename_warning"])
+
+                # 随后单独 rename-slot 恢复正确前缀名
+                ren1 = await sched.rename_slot(conv_id=c1["conv_id"], name="[GA-GB] skills", account_alias="user1")
+                ren2 = await sched.rename_slot(conv_id=c2["conv_id"], name="[GA-GB] GeminiAgent", account_alias="user1")
+                self.assertTrue(ren1["ok"] and ren1["renamed"])
+                self.assertTrue(ren2["ok"] and ren2["renamed"])
+                s1 = store.get_slot("user1", c1["conv_id"])
+                s2 = store.get_slot("user1", c2["conv_id"])
+                assert s1 is not None and s2 is not None
+                self.assertEqual(s1.display_name, "[GA-GB] skills")
+                self.assertEqual(s2.display_name, "[GA-GB] GeminiAgent")
+            finally:
+                await sched.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
