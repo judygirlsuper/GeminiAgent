@@ -613,15 +613,19 @@ func bindAuthorizedFolderViaMenuExplicit(
         var menus: [AXUIElement] = []
         axFindAll(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
         for m in menus {
-            var items: [AXUIElement] = []
-            axFindAll(m, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
-            for it in items {
-                let v = axString(it, kAXValueAttribute)
-                if !v.isEmpty && canonicalPath(v) == mountCanonical {
-                    openMenu = m
-                    matchedItem = it
-                    return true
-                }
+            let item = axFind(m, maxDepth: 8, pred: { element in
+                // New versions put folder choices inside a scroll area with a custom role.
+                let path = axString(element, kAXValueAttribute)
+                guard !path.isEmpty, canonicalPath(path) == mountCanonical else { return false }
+                if axString(element, kAXRoleAttribute) == "AXMenuItem" { return true }
+                var actions: CFArray?
+                return AXUIElementCopyActionNames(element, &actions) == .success
+                    && (actions as? [String])?.contains(kAXPressAction as String) == true
+            })
+            if let item {
+                openMenu = m
+                matchedItem = item
+                return true
             }
         }
         return false

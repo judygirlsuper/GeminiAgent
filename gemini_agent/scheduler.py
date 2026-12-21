@@ -41,7 +41,7 @@ from gemini_agent.protocol import (
     read_immutable_snapshot_page,
     safe_read_regular_file,
 )
-from gemini_agent.store import StateStore, check_sqlite_version
+from gemini_agent.store import StateStore, check_sqlite_version, slot_matches_prefix
 from gemini_agent.worktree import (
     WorktreeError,
     WorktreeExportResult,
@@ -320,6 +320,18 @@ def resolve_slot_prefix(caller_id: str = "", client_name: str = "", host_overrid
     return "[GA]"
 
 
+def normalize_slot_prefix(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Parameter `slot_prefix` must be a string.")
+    text = value.strip().upper()
+    if text in {"GA", "[GA]"}:
+        return "[GA]"
+    match = re.fullmatch(r"\[GA-([A-Z0-9]{1,12})\]|(?:GA-)?([A-Z0-9]{1,12})", text)
+    if match:
+        return f"[GA-{match.group(1) or match.group(2)}]"
+    raise ValueError("Parameter `slot_prefix` must be a prefix such as CC, GA-CC, or [GA-CC].")
+
+
 def format_default_slot_name(
     project_dir: str,
     index: int = 1,
@@ -374,6 +386,7 @@ class TaskScheduler:
         # Python 3.9 兼容：在运行中事件循环内惰性创建 asyncio.Lock，避免跨事件循环 RuntimeError
         self._ax_lock: Optional[asyncio.Lock] = None
         self._ax_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pool_lock: Optional[asyncio.Lock] = None
         self._running_coros: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._worktrees: dict[str, WorktreeSession] = {}
@@ -392,6 +405,11 @@ class TaskScheduler:
     async def _run_io(self, fn, *args, **kwargs) -> Any:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._io_executor, lambda: fn(*args, **kwargs))
+
+    def _get_pool_lock(self) -> asyncio.Lock:
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+        return self._pool_lock
 
     async def startup(self) -> dict[str, Any]:
         recovered = self.store.recover_orphaned_tasks_on_startup()
@@ -576,6 +594,7 @@ class TaskScheduler:
         brief_text: str,
         caller_id: str,
         client_name: str = "",
+        slot_prefix: str = "",
         timeout_sec: Optional[float] = None,
         reserve_sec: Optional[float] = None,
         isolation: IsolationMode = IsolationMode.NONE,
@@ -594,6 +613,7 @@ class TaskScheduler:
                 brief_text=brief_text,
                 caller_id=caller_id,
                 client_name=client_name,
+                slot_prefix=slot_prefix,
                 timeout_sec=timeout_sec,
                 reserve_sec=reserve_sec,
                 isolation=isolation,
@@ -614,6 +634,7 @@ class TaskScheduler:
         brief_text: str,
         caller_id: str,
         client_name: str = "",
+        slot_prefix: str = "",
         timeout_sec: Optional[float] = None,
         reserve_sec: Optional[float] = None,
         isolation: IsolationMode = IsolationMode.NONE,
@@ -682,9 +703,9 @@ class TaskScheduler:
         attempt_id = _new_id("att")
         proj_policy = await self._run_io(self.policy_store.get_policy, cproj)
 
-        preferred_prefix = resolve_slot_prefix(caller_id=caller_id, client_name=client_name)
+        preferred_prefix = slot_prefix or resolve_slot_prefix(caller_id=caller_id, client_name=client_name)
         # 3. 单次 SQLite BEGIN IMMEDIATE 原子准入：护栏复核 + 租槽 + 建任务 + 预留冷却时间戳（彻底消除双并发竞态！）
-        slot, record, gd, admit_status = self.store.atomic_admit_task(
+        admission = dict(
             guardrails=self.config.guardrails,
             account_alias=account_alias,
             canonical_mount=cmount,
@@ -699,6 +720,7 @@ class TaskScheduler:
             parent_task_id=parent_task_id,
             followup_conv_id=followup_conv_id,
             preferred_prefix=preferred_prefix,
+            require_prefix=bool(slot_prefix),
             metadata={
                 "is_followup": bool(followup_conv_id),
                 "auto_cleanup_worktree": bool(auto_cleanup_worktree),
@@ -707,6 +729,26 @@ class TaskScheduler:
                 "ui_model_name": "",
             },
         )
+        slot, record, gd, admit_status = self.store.atomic_admit_task(**admission)
+        if slot_prefix and admit_status == "no_slots":
+            async with self._get_pool_lock():
+                # Recheck after waiting so simultaneous requests do not provision duplicate slots.
+                slot, record, gd, admit_status = self.store.atomic_admit_task(**admission)
+                if admit_status == "no_slots":
+                    prepared = await self._prepare_resolved_pool(
+                        cproj, cmount, account_alias, 1, "", slot_prefix, retry_rename=True,
+                    )
+                    if not prepared["ok"]:
+                        return prepared
+                    created = prepared["created"][0]
+                    if not slot_matches_prefix(created["display_name"], slot_prefix):
+                        return {
+                            "ok": False,
+                            "code": int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED),
+                            "error": created.get("rename_warning") or f"Gemini.app did not confirm prefix {slot_prefix}.",
+                            "conv_id": created["conv_id"],
+                        }
+                    slot, record, gd, admit_status = self.store.atomic_admit_task(**admission)
         if admit_status == "guardrail_blocked" or not gd.allowed:
             return {
                 "ok": False,
@@ -2272,20 +2314,24 @@ class TaskScheduler:
             }
         acct = str(data_m.get("active_user_alias") or "")
         cmount = canonical_path(str(data_m.get("mount_dir") or ""))
+        slot_prefix = resolve_slot_prefix(caller_id=caller_id, client_name=client_name, host_override=host_override)
+        async with self._get_pool_lock():
+            return await self._prepare_resolved_pool(cproj, cmount, acct, count, name, slot_prefix)
+
+    async def _prepare_resolved_pool(
+        self, cproj: str, cmount: str, acct: str, count: int, name: str, slot_prefix: str,
+        *, retry_rename: bool = False,
+    ) -> dict[str, Any]:
         created: list[dict[str, Any]] = []
         n = max(1, min(5, int(count)))
 
-        existing_slots = [
-            s for s in self.store.list_slots(account_alias=acct, canonical_project=cproj)
-            if s.state != SlotState.RETIRED
-        ]
+        existing_slots = self.store.list_slots(account_alias=acct, canonical_project=cproj)
         used_names = {s.display_name for s in existing_slots if s.display_name}
-        slot_prefix = resolve_slot_prefix(caller_id=caller_id, client_name=client_name, host_override=host_override)
         next_seq = 1
         custom_base = sanitize_slot_name(name)
 
         prep_params = inspect.signature(self.ax.prepare_slot).parameters
-        supports_slot_name = "slot_name" in prep_params or any(
+        supports_extra_kwargs = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in prep_params.values()
         )
 
@@ -2301,8 +2347,12 @@ class TaskScheduler:
             used_names.add(target_name)
 
             prep_kwargs: dict[str, Any] = {"mount_dir": cmount, "project_dir": cproj}
-            if supports_slot_name:
+            if "slot_name" in prep_params or supports_extra_kwargs:
                 prep_kwargs["slot_name"] = target_name
+            if "expected_account" in prep_params or supports_extra_kwargs:
+                prep_kwargs["expected_account"] = acct
+            if retry_rename and ("retry_rename" in prep_params or supports_extra_kwargs):
+                prep_kwargs["retry_rename"] = True
             rc_p, data_p = await self._run_ax(self.ax.prepare_slot, **prep_kwargs)
             cid = str(data_p.get("conv_id") or "")
             raw_cands = data_p.get("candidate_conv_ids")

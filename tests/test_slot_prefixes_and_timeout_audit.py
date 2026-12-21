@@ -340,6 +340,16 @@ class TestSlotPrefixesAndTimeoutAuditAsync(unittest.IsolatedAsyncioTestCase):
             method, params = fake_client.calls[0]
             self.assertEqual(method, "submit")
             self.assertEqual(params["client_name"], "Grok Build")
+            self.assertEqual(params["slot_prefix"], "[GA-GB]")
+
+            await srv._call_tool("submit", {
+                "dir": str(tmp_path), "brief_text": "hello", "slot_prefix": "[GA-CX]",
+            })
+            self.assertEqual(fake_client.calls[-1][1]["slot_prefix"], "[GA-CX]")
+            with self.assertRaisesRegex(ValueError, "slot_prefix"):
+                await srv._call_tool("submit", {
+                    "dir": str(tmp_path), "brief_text": "hello", "slot_prefix": "[GA-CC] project title",
+                })
 
     async def test_timeout_stop_absent_in_progress_diagnosis_and_reprobe_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as td:

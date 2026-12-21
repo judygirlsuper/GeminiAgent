@@ -627,6 +627,168 @@ func dispatchCommand() -> JSONResult {
             failures.append("model_extract_reject_non_model")
         }
 
+        // 14. 长会话 stop_button 探测收敛（跳过历史旧 AXRow 及消息行虚拟化瞬态错，composer 与全局 AXError 仍严格 fail-closed）
+        final class MockAXNode {
+            let tag: String
+            let roleResult: AXReadResult<String>
+            let buttonId: String
+            let buttonErr: AXError?
+            let childrenResult: StopButtonChildrenReadResult<MockAXNode>
+            init(
+                tag: String,
+                role: String = "AXGroup",
+                roleErr: AXError? = nil,
+                buttonId: String = "",
+                buttonErr: AXError? = nil,
+                children: [MockAXNode] = [],
+                childrenErr: AXError? = nil
+            ) {
+                self.tag = tag
+                self.roleResult = roleErr.map { .failure($0) } ?? .value(role)
+                self.buttonId = buttonId
+                self.buttonErr = buttonErr
+                self.childrenResult = childrenErr.map { .uncertain($0) } ?? .children(children)
+            }
+        }
+        func runMockStopProbe(_ root: MockAXNode) -> StopButtonTreeSearchResult<MockAXNode> {
+            return probeStopButtonInTree(
+                root,
+                maxDepth: 18,
+                tailMessageRows: kStopButtonTailMessageRows,
+                readRole: { $0.roleResult },
+                matchButton: { node, inRow in
+                    if let err = node.buttonErr {
+                        if inRow && isTransientMessageRowAXError(err) {
+                            return .matched(false)
+                        }
+                        return .uncertain(err)
+                    }
+                    return .matched(isStopButtonMatch(identifier: node.buttonId))
+                },
+                readChildren: { $0.childrenResult }
+            )
+        }
+
+        if !isTransientMessageRowAXError(.failure) ||
+           !isTransientMessageRowAXError(.invalidUIElement) ||
+           isTransientMessageRowAXError(.cannotComplete) ||
+           isTransientMessageRowAXError(.apiDisabled) ||
+           isTransientMessageRowAXError(.illegalArgument) {
+            failures.append("stop_probe_transient_err_classification")
+        }
+        if selectMessageRowsToProbe([0, 1, 2, 3, 4], tailCount: 2) != [3, 4] ||
+           selectMessageRowsToProbe([10], tailCount: 2) != [10] {
+            failures.append("stop_probe_select_tail_rows")
+        }
+
+        // 场景 A：复现 25 行长会话，第 9 行报 -25200，第 17 行报 -25202，第 24 行表格滚动区报 -25202，composer 正常空闲 -> 必须 .notFound
+        var longRows: [MockAXNode] = []
+        for idx in 0..<25 {
+            if idx == 9 {
+                longRows.append(MockAXNode(tag: "row9", role: "AXRow", children: [
+                    MockAXNode(tag: "row9_scroll", role: "AXScrollArea", children: [
+                        MockAXNode(tag: "row9_bad", role: "AXGroup", childrenErr: .failure)
+                    ])
+                ]))
+            } else if idx == 17 {
+                longRows.append(MockAXNode(tag: "row17", role: "AXRow", children: [
+                    MockAXNode(tag: "row17_scroll", role: "AXScrollArea", children: [
+                        MockAXNode(tag: "row17_bad", role: "AXGroup", childrenErr: .invalidUIElement)
+                    ])
+                ]))
+            } else if idx == 24 {
+                longRows.append(MockAXNode(tag: "row24", role: "AXRow", children: [
+                    MockAXNode(tag: "row24_table_scroll", role: "AXScrollArea", children: [
+                        MockAXNode(tag: "row24_table_bad", role: "AXGroup", childrenErr: .invalidUIElement)
+                    ])
+                ]))
+            } else {
+                longRows.append(MockAXNode(tag: "row\(idx)", role: "AXRow"))
+            }
+        }
+        let idleLongContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "composer_scroll", role: "AXScrollArea", children: [MockAXNode(tag: "ta", role: "AXTextArea")]),
+            MockAXNode(tag: "mic", role: "AXButton", buttonId: "mic_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: longRows),
+                MockAXNode(tag: "msg_sb", role: "AXScrollBar")
+            ])
+        ])
+        if case .notFound = runMockStopProbe(idleLongContent) {
+            // ok
+        } else {
+            failures.append("stop_probe_long_history_transient_errors_must_be_not_found")
+        }
+
+        // 场景 B：composer 存在 stop_button -> 立即命中 .found
+        let activeComposerContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "stop", role: "AXButton", buttonId: "stop_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: longRows)
+            ])
+        ])
+        if case .found(let hit) = runMockStopProbe(activeComposerContent), hit.tag == "stop" {
+            // ok
+        } else {
+            failures.append("stop_probe_composer_hit_must_be_found")
+        }
+
+        // 场景 C：末尾最新 AXRow 中存在 stop_button -> 依然命中 .found
+        var tailStopRows = longRows
+        tailStopRows[24] = MockAXNode(tag: "row24_stop", role: "AXRow", children: [
+            MockAXNode(tag: "inline_stop", role: "AXButton", buttonId: "stop_button")
+        ])
+        let activeTailRowContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "mic", role: "AXButton", buttonId: "mic_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: tailStopRows)
+            ])
+        ])
+        if case .found(let hit) = runMockStopProbe(activeTailRowContent), hit.tag == "inline_stop" {
+            // ok
+        } else {
+            failures.append("stop_probe_tail_row_hit_must_be_found")
+        }
+
+        // 场景 D：composer 区域按钮遇 -25200 或子节点遇 -25202 -> 必须保持严格 .uncertain（绝不放水）
+        let brokenComposerContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "broken_btn", role: "AXButton", buttonErr: .failure),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: longRows)
+            ])
+        ])
+        if case .uncertain(let err) = runMockStopProbe(brokenComposerContent), err == .failure {
+            // ok
+        } else {
+            failures.append("stop_probe_composer_failure_must_be_uncertain")
+        }
+
+        let brokenComposerGroup = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "composer_group", role: "AXGroup", children: [
+                MockAXNode(tag: "stale_ctrl", roleErr: .invalidUIElement)
+            ])
+        ])
+        if case .uncertain(let err) = runMockStopProbe(brokenComposerGroup), err == .invalidUIElement {
+            // ok
+        } else {
+            failures.append("stop_probe_non_row_role_err_must_be_uncertain")
+        }
+
+        // 场景 E：末尾 AXRow 遇全局性错误 cannotComplete (-25204) -> 必须保持严格 .uncertain
+        var fatalTailRows = longRows
+        fatalTailRows[24] = MockAXNode(tag: "row24_fatal", role: "AXRow", childrenErr: .cannotComplete)
+        let fatalTailContent = MockAXNode(tag: "content", children: [
+            MockAXNode(tag: "mic", role: "AXButton", buttonId: "mic_button"),
+            MockAXNode(tag: "msg_scroll", role: "AXScrollArea", children: [
+                MockAXNode(tag: "msg_group", role: "AXGroup", children: fatalTailRows)
+            ])
+        ])
+        if case .uncertain(let err) = runMockStopProbe(fatalTailContent), err == .cannotComplete {
+            // ok
+        } else {
+            failures.append("stop_probe_tail_row_cannot_complete_must_be_uncertain")
+        }
+
         let passed = failures.isEmpty
         return JSONResult(
             ok: passed,
@@ -1176,8 +1338,10 @@ func dispatchCommand() -> JSONResult {
             return JSONResult(ok: false, code: HelperExitCode.sendFailed.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "无法确认已选中目标会话 \(convId)", ax_error_code: sel.axErr?.rawValue, conv_id: convId, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
         }
 
-        if hasStopButtonStrict(mwNow) != false {
-            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "会话 \(convId) 正文存在 stop_button 或 AX 读取不确定，拒绝发送", conv_id: convId, has_stop_button: hasStopButtonStrict(mwNow), submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
+        let preSendStop = hasStopButtonStrict(mwNow)
+        if preSendStop != false {
+            let preSendStopState = (preSendStop == true) ? "present" : "uncertain"
+            return JSONResult(ok: false, code: HelperExitCode.slotUnhealthy.rawValue, policy: RunPolicy.strictBackground.rawValue, error: "会话 \(convId) 正文存在 stop_button 或 AX 读取不确定，拒绝发送", conv_id: convId, has_stop_button: preSendStop, stop_button_state: preSendStopState, submission_state: SubmissionOutcomeState.preSendFailed.rawValue, elapsed_ms: elapsedMs())
         }
 
         let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
@@ -1465,7 +1629,8 @@ func dispatchCommand() -> JSONResult {
         let mountCanonical = canonicalPath(mountRaw)
         let projCanonical = canonicalPath(projRaw)
         let acct = resolveAccountAndConnectedFolders()
-        if acct.state == .ambiguousOrMissing {
+        let expectedAccount = parseFlagValue("--expected-account") ?? ""
+        if acct.state == .ambiguousOrMissing || !matchesExpectedAccount(expectedAccount, actualAccount: acct.alias) {
             return JSONResult(ok: false, code: HelperExitCode.accountAmbiguous.rawValue, policy: policy.rawValue, error: acct.error, elapsed_ms: elapsedMs())
         }
         guard acct.connectedFolders.contains(mountCanonical), isPath(projCanonical, under: mountCanonical) else {
@@ -1629,7 +1794,10 @@ func dispatchCommand() -> JSONResult {
         // 在同一次 explicit-setup 维护窗口内尝试精确重命名侧边栏会话；若 UI 改版失败则安全降级不阻断建槽，且确保不残留弹窗！
         let mwForRename = getMainWindow(axApp) ?? mw
         let renameSnap = captureDesktopSnapshot(app: app, mw: mwForRename)
-        let renameRes = renameConversationExplicit(axApp, app: app, convId: newConvId, title: targetSlotName)
+        let renameRes = renameConversationExplicit(
+            axApp, app: app, convId: newConvId, title: targetSlotName,
+            retryAfterUnconfirmedTitle: hasFlag("--retry-rename")
+        )
         let renameRestore = restoreDesktopSnapshot(renameSnap, app: app, axApp: axApp)
         let allRestoreSteps = restoreSteps + renameRestore
         let fallbackDesc = (renameRes.sidebarDesc ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

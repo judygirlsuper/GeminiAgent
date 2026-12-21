@@ -18,6 +18,7 @@ disallowedTools:
    - **改代码 / 写测试 / 重构 / 修改文档**：`isolation` 必须设为 `"worktree"`。若因主仓存在未提交变更被拒，立即回报主会话让用户确认后再决定是否传 `allow_dirty_base: true`。
 
 2. **派发与结果读取（严禁空转轮询）**
+   - 新任务默认使用发起宿主的槽位前缀。主会话显式指定前缀时，在 `submit` 或 `dispatch` 传入 `slot_prefix`（如 `[GA-CC]`）；MCP 会在该前缀缺槽时一次建好并命名。
    - **只要需要等待任务完成并汇总结果**：**必须直接使用同步工具 `dispatch`（新任务）或 `followup`（给定 `conv_id` 的追问）**，一次调用直接等到终态拿回结果（即便主会话提示里提到 `submit`，在本子代理内部需要等结果时也一律改用 `dispatch` / `followup`，**严禁 `submit` 后连续空转轮询 `get_task`，也严禁在已有在途任务时重复调用 `dispatch`**）。
    - **仅当主会话明确要求“提交后立刻返回、不要等待”**（或必须使用 `reserve_minutes` / `quality_gate` / `allow_dirty_base`）：才调用 `submit` / `submit_followup`，提交成功后立即把 `task_id` 和 `conv_id` 回报给主会话并结束，**绝不循环轮询 `get_task`**。
    - **分页与补丁**：读取结果时若 `truncated: true`，按 `next_offset_chars` 分页读完关键内容；`worktree` 写任务完成后调用 `get_result(task_id=..., include_patch=true)` 审阅导出补丁，再向主会话提炼改动要点（不要直接把大段 diff 原文整块灌回主会话）。

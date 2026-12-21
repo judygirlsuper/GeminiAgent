@@ -12,6 +12,7 @@ description: >-
 1. **默认异步派发（优先 `submit`）**：
    - 除非用户明确要求“同步等它跑完再回复”，一律使用 `submit`（避免 `dispatch` 长阻塞主会话）。
    - 提交成功后立即向用户回报 `task_id`、`conv_id` 及隔离模式；除非用户明确要求继续盯完，否则把控制权交还主会话，待用户询问或需要汇总时再查 `get_task` / `get_result`。
+   - stdio MCP 的 `submit` 和 `dispatch` 按发起宿主选择槽位。用户指定前缀时传 `slot_prefix`（如 `CC` 或 `[GA-CC]`）。已授权项目缺少该前缀的槽位时，本次调用会自动建槽并命名。
 2. **写代码开 `worktree`，只读分析不开 `worktree`**：
    - **只读调研 / 架构梳理 / 代码审计 / 排障定位**：设 `isolation: "none"`，并在 `brief_text` 明确写明“仅只读分析，严禁修改或创建任何项目文件”。
    - **改代码 / 写测试 / 重构 / 文档修改**：默认设 `isolation: "worktree"`；若主仓存在未提交变更，先向用户说明并确认后再决定是否传 `allow_dirty_base: true`。完成后通过 `get_result(task_id=..., include_patch=true)` 读取补丁并先审查再合入。

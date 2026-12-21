@@ -24,6 +24,10 @@ from gemini_agent.models import (
 MIN_SAFE_SQLITE_VERSION = (3, 37, 0)
 
 
+def slot_matches_prefix(display_name: str, prefix: str) -> bool:
+    return display_name == prefix or display_name.startswith(f"{prefix} ")
+
+
 def _slot_affinity_rank(display_name: str, preferred_prefix: str) -> int:
     """计算槽位与宿主前缀的亲和度排序键（越小越优先）：
     - 0: 精确匹配 preferred_prefix（如 `[GA-CC] ...`）
@@ -758,6 +762,7 @@ class StateStore:
         parent_task_id: str = "",
         followup_conv_id: str = "",
         preferred_prefix: str = "",
+        require_prefix: bool = False,
         metadata: Optional[dict[str, Any]] = None,
         now: Optional[float] = None,
     ) -> tuple[Optional[SlotRecord], Optional[TaskRecord], GuardrailDecision, str]:
@@ -824,6 +829,13 @@ class StateStore:
                     """,
                     (account_alias, cproj),
                 ).fetchall()
+                if require_prefix:
+                    all_rows = [
+                        r for r in all_rows
+                        if r["canonical_mount"] == cmount
+                        and r["state"] != SlotState.RETIRED.value
+                        and slot_matches_prefix(r["display_name"], preferred_prefix)
+                    ]
                 if not all_rows:
                     return None, None, gd, "no_slots"
                 avail_rows = []

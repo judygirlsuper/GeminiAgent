@@ -25,11 +25,16 @@ from gemini_agent import __version__
 from gemini_agent.config import AgentConfig, canonical_path
 from gemini_agent.daemon import DaemonClient, MAX_IPC_LINE_BYTES, _strict_json_loads
 from gemini_agent.models import ExitCode, TaskState
+from gemini_agent.scheduler import normalize_slot_prefix, resolve_slot_prefix
 
 SERVER_INFO = {"name": "gemini-agent", "version": __version__}
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 BATCH_UNSUPPORTED_VERSIONS = frozenset({"2025-11-25", "2025-06-18"})
+SLOT_PREFIX_SCHEMA = {
+    "type": "string",
+    "description": "槽位名前缀，例如 CC 或 [GA-CC]。默认按发起宿主推断；对应前缀缺槽时自动创建并命名，可能短暂打开 Gemini.app 菜单。",
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -40,6 +45,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
+                "slot_prefix": SLOT_PREFIX_SCHEMA,
                 "timeout_minutes": {"type": "number", "description": "总超时（分钟），默认 15", "default": 15},
                 "isolation": {"type": "string", "enum": ["none", "worktree"], "description": "工作区隔离模式（worktree 隔离并发写冲突，非父目录安全沙箱）", "default": "none"},
                 "allow_dirty_base": {"type": "boolean", "description": "worktree 模式下允许基于脏主仓的 HEAD 创建工作树", "default": False},
@@ -121,6 +127,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
+                "slot_prefix": SLOT_PREFIX_SCHEMA,
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
                 "isolation": {"type": "string", "enum": ["none", "worktree"], "default": "none"},
             },
@@ -502,12 +509,19 @@ class AsyncMcpServer:
 
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
+    def _new_task_slot_prefix(self, args: dict[str, Any]) -> str:
+        if "slot_prefix" in args:
+            return normalize_slot_prefix(args["slot_prefix"])
+        inferred = resolve_slot_prefix(caller_id=self.caller_id, client_name=self._client_name)
+        return inferred if inferred != "[GA]" else ""
+
     async def _preflight_submit_when_daemon_stopped(
         self,
         *,
         project_dir: str,
         brief_text: str,
         conv_id: str = "",
+        slot_prefix: str = "",
     ) -> Optional[dict[str, Any]]:
         """守护进程未运行时执行无副作用预检；若条件不满足则快速拒单且绝不拉起常驻守护进程。"""
         if not brief_text or not brief_text.strip():
@@ -551,6 +565,9 @@ class AsyncMcpServer:
         ax_err = evaluate_ax_check_result(rc_c, data_c)
         if ax_err is not None:
             return ax_err
+
+        if slot_prefix:
+            return None  # The running daemon must check and, if needed, provision this prefix.
 
         return evaluate_slot_preflight(
             st,
@@ -686,10 +703,12 @@ class AsyncMcpServer:
             isolation = str(args.get("isolation") or "none")
             if isolation not in ("none", "worktree"):
                 raise ValueError("Parameter `isolation` must be 'none' or 'worktree'.")
+            slot_prefix = self._new_task_slot_prefix(args) if plugin_options is None else ""
             if await self.client.ping(timeout_sec=1.0) is None:
                 preflight_err = await self._preflight_submit_when_daemon_stopped(
                     project_dir=project_dir,
                     brief_text=brief_text,
+                    slot_prefix=slot_prefix,
                 )
                 if preflight_err is not None:
                     return _tool_result(preflight_err, is_error=True)
@@ -700,12 +719,14 @@ class AsyncMcpServer:
                     "brief_text": brief_text,
                     "caller_id": self.caller_id,
                     "client_name": self._client_name,
+                    "slot_prefix": slot_prefix,
                     "timeout_sec": timeout_min * 60.0,
                     "reserve_sec": reserve_min * 60.0,
                     "isolation": isolation,
                     "allow_dirty_base": _optional_bool(args, "allow_dirty_base", False),
                     "enable_quality_gate": _optional_bool(args, "quality_gate", False),
                 },
+                timeout_sec=120.0 if slot_prefix else 30.0,
             )
             if resp.get("ok") and resp.get("task_id") and on_submitted is not None:
                 on_submitted(str(resp["task_id"]))
@@ -1004,6 +1025,7 @@ class AsyncMcpServer:
                 conv_id = _require_str(args, "conv_id")
                 brief_text = _require_str(args, "text")
                 isolation = "none"
+            slot_prefix = self._new_task_slot_prefix(args) if name == "dispatch" else ""
 
             # 将 submit 过程 shield 并纳入取消处理窗口，防止在 submit await 期间收到显式 notifications/cancelled 漏取消 Daemon 任务！
             submit_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
@@ -1015,9 +1037,11 @@ class AsyncMcpServer:
                         "conv_id": conv_id,
                         "caller_id": self.caller_id,
                         "client_name": self._client_name,
+                        "slot_prefix": slot_prefix,
                         "timeout_sec": timeout_min * 60.0,
                         "isolation": isolation,
                     },
+                    timeout_sec=120.0 if slot_prefix else 30.0,
                 )
             )
             tid = ""

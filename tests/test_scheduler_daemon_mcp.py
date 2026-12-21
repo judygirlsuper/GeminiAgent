@@ -338,6 +338,33 @@ class TestSchedulerDaemonMcp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp["code"], int(ExitCode.UNMOUNTED_OR_NO_SLOT))
         self.assertFalse(any(c[0] == "prepare-slot" for c in self.fake_ax.calls))
 
+    async def test_prefixed_submissions_share_one_new_slot_and_skip_other_prefixes(self) -> None:
+        self.scheduler.store.register_slot(
+            account_alias="user1",
+            conv_id="sidebar.conversation.c_aaaaaaaa11111111",
+            canonical_mount=str(self.mount),
+            canonical_project=str(self.proj),
+            display_name="[GA-AGY] proj",
+        )
+        params = {
+            "project_dir": str(self.proj), "brief_text": "hello",
+            "caller_id": "mcp_claude", "slot_prefix": "GA-CX", "reserve_sec": 60,
+        }
+        submissions = await asyncio.gather(*(
+            self.client.call("submit", params, auto_start=False) for _ in range(2)
+        ))
+        self.assertEqual(sum(r["ok"] for r in submissions), 1)
+        accepted = next(r for r in submissions if r["ok"])
+        self.assertEqual(accepted["slot_name"], "[GA-CX] proj")
+        prep_calls = [args for action, args in self.fake_ax.calls if action == "prepare-slot"]
+        self.assertEqual([args["slot_name"] for args in prep_calls], ["[GA-CX] proj"])
+        await self.client.call("wait_task", {
+            "task_id": accepted["task_id"], "caller_id": "mcp_claude", "timeout_sec": 5,
+        })
+        self.assertTrue(all(
+            args["conv_id"] == accepted["conv_id"] for action, args in self.fake_ax.calls if action == "send"
+        ))
+
     async def test_submission_unknown_quarantines_slot_and_never_retries(self) -> None:
         cid = "sidebar.conversation.c_aaaaaaaa11111111"
         self.scheduler.store.register_slot(

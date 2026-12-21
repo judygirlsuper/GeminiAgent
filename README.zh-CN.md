@@ -168,6 +168,8 @@ python3 -m gemini_agent.cli daemon stop --json
 | `followup` | 同步在已有会话追问并等待终态返回（仅独立 stdio MCP 提供） | `conv_id`, `dir`, `text`, `timeout` |
 | `status` | 查看当前调用者的在跑或历史任务列表 | `all` |
 
+独立 stdio MCP 的 `submit` 和 `dispatch` 会按调用宿主选择槽位，如 Claude Code 使用 `[GA-CC]`。传入 `slot_prefix` 可以覆盖默认值，例如 `CX` 或 `[GA-CX]`。目录已经授权且缺少对应槽位时，同一次调用会建好并命名，Gemini.app 的菜单可能短暂出现。仅有忙碌或隔离槽位时，工具会返回该前缀的状态。
+
 ### 3. 在 Antigravity / Claude Code 中用自然语言调用
 重载 MCP 后，直接用自然语言即可驱动，例如：
 - **异步后台调研**：“用 `gemini-agent` 后台让本机 Gemini App 只读分析 `~/Projects/my-app` 的数据库查询瓶颈，先提交别等，你继续帮我改前端。”

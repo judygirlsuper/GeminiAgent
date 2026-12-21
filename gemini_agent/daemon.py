@@ -22,7 +22,7 @@ from typing import Any, Optional, TextIO
 
 from gemini_agent.config import AgentConfig, atomic_write_bytes, ensure_private_dir
 from gemini_agent.models import ExitCode, IsolationMode, ToolApprovalMode
-from gemini_agent.scheduler import TaskScheduler
+from gemini_agent.scheduler import TaskScheduler, normalize_slot_prefix
 
 # 调大 StreamReader 读取上限至 16 MiB（避免 Python 3.9 默认 64 KiB 上限在长任务书时崩溃）
 MAX_IPC_LINE_BYTES = 16 * 1024 * 1024
@@ -331,11 +331,17 @@ class SupervisorDaemon:
                     iso = IsolationMode(iso_raw)
                 except ValueError:
                     return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Invalid isolation mode: {iso_raw}"}
+                raw_prefix = params.get("slot_prefix", "")
+                try:
+                    slot_prefix = normalize_slot_prefix(raw_prefix) if raw_prefix != "" else ""
+                except ValueError as exc:
+                    return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": str(exc)}
                 return await self.scheduler.submit_task(
                     project_dir=str(params.get("project_dir") or ""),
                     brief_text=str(params.get("brief_text") or ""),
                     caller_id=caller_id,
                     client_name=str(params.get("client_name") or ""),
+                    slot_prefix=slot_prefix,
                     timeout_sec=params.get("timeout_sec"),
                     reserve_sec=params.get("reserve_sec"),
                     isolation=iso,

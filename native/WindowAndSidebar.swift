@@ -642,7 +642,188 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
     return axFind(root, maxDepth: depth, pred: { isRemoveFolderButton($0) }) != nil
 }
 
-/// 严格三态定位 stop_button：任一层内容容器或深层子节点/属性读取遇 AXError 均返回 .uncertain，绝不误判“无停止按钮”！
+let kStopButtonTailMessageRows = 2
+
+enum StopButtonTreeSearchResult<Node> {
+    case found(Node)
+    case notFound
+    case uncertain(AXError)
+}
+
+enum StopButtonChildrenReadResult<Node> {
+    case children([Node])
+    case uncertain(AXError)
+}
+
+/// 纯函数：判断给定 AXError 是否属于聊天消息行内虚拟化/懒加载子树常见的瞬态读错误（-25200 failure / -25202 invalidUIElement）。
+/// 注意：全局性或通信类错误（如 cannotComplete / apiDisabled / illegalArgument）必须保持 false，绝不静默吞错！
+func isTransientMessageRowAXError(_ err: AXError) -> Bool {
+    return err == .failure || err == .invalidUIElement
+}
+
+/// 纯函数：从消息列表容器的 AXRow 列表中仅保留末尾最新若干行，跳过历史旧消息行。
+func selectMessageRowsToProbe<T>(_ rows: [T], tailCount: Int = kStopButtonTailMessageRows) -> [T] {
+    guard tailCount > 0, !rows.isEmpty else { return [] }
+    if rows.count <= tailCount { return rows }
+    return Array(rows.suffix(tailCount))
+}
+
+/// 通用三态 stop_button 树探测算法（同时供生产 AXUIElement 与 self-test 纯树模型调用）：
+/// 1. 非消息行区域（composer / 底部输入与控制栏 / 主内容框架）：保持 100% 严格 fail-closed，任一节点或属性遇 AXError 均返回 .uncertain；
+/// 2. 遇到包含 AXRow 的消息列表容器时：优先严格扫描全部非 AXRow 子节点；仅在未命中且非消息区无错时，截取最后 tailMessageRows 个 AXRow 做补充探测；
+/// 3. 在 AXRow 内部子树探测时：命中 stop_button 立即返回 .found；遇 -25200/-25202（历史卡片/表格滚动区虚拟化瞬态错）安全降级跳过，其余 AXError 仍严格上报 .uncertain。
+func probeStopButtonInTree<Node>(
+    _ root: Node,
+    maxDepth: Int = 18,
+    tailMessageRows: Int = kStopButtonTailMessageRows,
+    readRole: (Node) -> AXReadResult<String>,
+    matchButton: (Node, Bool) -> AXStrictMatch,
+    readChildren: (Node) -> StopButtonChildrenReadResult<Node>
+) -> StopButtonTreeSearchResult<Node> {
+    func walk(_ node: Node, depth: Int, inMessageRow: Bool, knownRole: String? = nil) -> StopButtonTreeSearchResult<Node> {
+        let role: String?
+        if let kr = knownRole {
+            role = kr
+        } else {
+            switch readRole(node) {
+            case .value(let r):
+                role = r
+            case .missing:
+                role = nil
+            case .failure(let err):
+                if err == .attributeUnsupported {
+                    role = nil
+                } else if inMessageRow && isTransientMessageRowAXError(err) {
+                    return .notFound
+                } else {
+                    return .uncertain(err)
+                }
+            }
+        }
+
+        if role == "AXButton" {
+            switch matchButton(node, inMessageRow) {
+            case .matched(true):
+                return .found(node)
+            case .matched(false):
+                break
+            case .uncertain(let err):
+                if inMessageRow && isTransientMessageRowAXError(err) {
+                    return .notFound
+                }
+                return .uncertain(err)
+            }
+        }
+
+        if depth >= maxDepth {
+            return .notFound
+        }
+
+        let children: [Node]
+        switch readChildren(node) {
+        case .children(let list):
+            children = list
+        case .uncertain(let err):
+            if inMessageRow && isTransientMessageRowAXError(err) {
+                return .notFound
+            }
+            return .uncertain(err)
+        }
+        if children.isEmpty {
+            return .notFound
+        }
+
+        if inMessageRow {
+            var sawUncertain: AXError? = nil
+            for child in children {
+                switch walk(child, depth: depth + 1, inMessageRow: true) {
+                case .found(let hit):
+                    return .found(hit)
+                case .notFound:
+                    break
+                case .uncertain(let err):
+                    if sawUncertain == nil { sawUncertain = err }
+                }
+            }
+            if let err = sawUncertain {
+                return .uncertain(err)
+            }
+            return .notFound
+        }
+
+        var nonRowChildren: [(node: Node, role: String?)] = []
+        var rowChildren: [Node] = []
+        var fatalRoleErr: AXError? = nil
+        var deferredTransientRoleErr: AXError? = nil
+
+        for child in children {
+            switch readRole(child) {
+            case .value(let r):
+                if r == "AXRow" {
+                    rowChildren.append(child)
+                } else {
+                    nonRowChildren.append((child, r))
+                }
+            case .missing:
+                nonRowChildren.append((child, nil))
+            case .failure(let err):
+                if err == .attributeUnsupported {
+                    nonRowChildren.append((child, nil))
+                } else if isTransientMessageRowAXError(err) {
+                    if deferredTransientRoleErr == nil { deferredTransientRoleErr = err }
+                } else {
+                    if fatalRoleErr == nil { fatalRoleErr = err }
+                }
+            }
+        }
+
+        var sawPrimaryUncertain: AXError? = fatalRoleErr
+        if rowChildren.isEmpty, sawPrimaryUncertain == nil, let transientErr = deferredTransientRoleErr {
+            sawPrimaryUncertain = transientErr
+        }
+
+        for entry in nonRowChildren {
+            switch walk(entry.node, depth: depth + 1, inMessageRow: false, knownRole: entry.role) {
+            case .found(let hit):
+                return .found(hit)
+            case .notFound:
+                break
+            case .uncertain(let err):
+                if sawPrimaryUncertain == nil { sawPrimaryUncertain = err }
+            }
+        }
+
+        if let err = sawPrimaryUncertain {
+            return .uncertain(err)
+        }
+
+        if !rowChildren.isEmpty {
+            let tailRows = selectMessageRowsToProbe(rowChildren, tailCount: tailMessageRows)
+            var sawTailUncertain: AXError? = nil
+            for row in tailRows {
+                switch walk(row, depth: depth + 1, inMessageRow: true, knownRole: "AXRow") {
+                case .found(let hit):
+                    return .found(hit)
+                case .notFound:
+                    break
+                case .uncertain(let err):
+                    if sawTailUncertain == nil { sawTailUncertain = err }
+                }
+            }
+            if let err = sawTailUncertain {
+                return .uncertain(err)
+            }
+        }
+
+        return .notFound
+    }
+
+    return walk(root, depth: 0, inMessageRow: false)
+}
+
+/// 严格三态定位 stop_button：
+/// - 对非消息行区域（底部 composer 及主内容框架）保持严格 fail-closed，任一节点或属性遇 AXError 均返回 .uncertain；
+/// - 对聊天消息列表容器跳过历史旧 AXRow，仅补充探测末尾最新若干行，并容忍消息行内部虚拟化子树常见瞬态错（-25200/-25202），防止长会话误报 uncertain 拒发。
 func findStopButtonStrict(_ mw: AXUIElement, maxDepth: Int = 18) -> AXStrictSearchResult {
     let content: AXUIElement
     switch findContentContainerStrict(mw) {
@@ -653,56 +834,95 @@ func findStopButtonStrict(_ mw: AXUIElement, maxDepth: Int = 18) -> AXStrictSear
     case .uncertain(let err):
         return .uncertain(err)
     }
-    return axFindStrictChecked(content, maxDepth: maxDepth, pred: { el in
-        // 仅对 AXButton 读取 AXIdentifier：macOS AppKit/SwiftUI 中 AXTextArea/AXGroup 对 AXIdentifier 常返回 kAXErrorFailure(-25200)
-        switch axReadString(el, kAXRoleAttribute) {
-        case .value(let role):
-            guard role == "AXButton" else { return .matched(false) }
-        case .missing:
-            return .matched(false)
-        case .failure(let rErr):
-            return rErr == .attributeUnsupported ? .matched(false) : .uncertain(rErr)
-        }
-        let identVal: String
-        switch axReadString(el, "AXIdentifier") {
-        case .value(let ident):
-            identVal = ident
-            if isStopButtonMatch(identifier: identVal) {
-                return .matched(true)
-            }
-            if !identVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return .matched(false)
-            }
-        case .missing:
-            identVal = ""
-        case .failure(let err):
-            if err == .attributeUnsupported {
+
+    let res = probeStopButtonInTree(
+        content,
+        maxDepth: maxDepth,
+        tailMessageRows: kStopButtonTailMessageRows,
+        readRole: { el in
+            axReadString(el, kAXRoleAttribute)
+        },
+        matchButton: { el, inMessageRow in
+            // 仅对 AXButton 读取 AXIdentifier：macOS AppKit/SwiftUI 中 AXTextArea/AXGroup 对 AXIdentifier 常返回 kAXErrorFailure(-25200)
+            let identVal: String
+            switch axReadString(el, "AXIdentifier") {
+            case .value(let ident):
+                identVal = ident
+                if isStopButtonMatch(identifier: identVal) {
+                    return .matched(true)
+                }
+                if !identVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return .matched(false)
+                }
+            case .missing:
                 identVal = ""
-            } else {
+            case .failure(let err):
+                if err == .attributeUnsupported {
+                    identVal = ""
+                } else if inMessageRow && isTransientMessageRowAXError(err) {
+                    return .matched(false)
+                } else {
+                    return .uncertain(err)
+                }
+            }
+            // 无 AXIdentifier 时才检查明确的停止生成描述/标题（对不支持该属性的按钮安全忽略）
+            let descVal: String
+            switch axReadString(el, kAXDescriptionAttribute) {
+            case .value(let d):
+                descVal = d
+            case .missing, .failure(.attributeUnsupported):
+                descVal = ""
+            case .failure(let err):
+                if inMessageRow && isTransientMessageRowAXError(err) {
+                    return .matched(false)
+                }
                 return .uncertain(err)
             }
+            let titleVal: String
+            switch axReadString(el, kAXTitleAttribute) {
+            case .value(let t):
+                titleVal = t
+            case .missing, .failure(.attributeUnsupported):
+                titleVal = ""
+            case .failure(let err):
+                if inMessageRow && isTransientMessageRowAXError(err) {
+                    return .matched(false)
+                }
+                return .uncertain(err)
+            }
+            return .matched(isStopButtonMatch(identifier: identVal, description: descVal, title: titleVal))
+        },
+        readChildren: { el in
+            var raw: AnyObject?
+            let err = AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &raw)
+            if err != .success {
+                if err == .noValue || err == .attributeUnsupported {
+                    return .children([])
+                }
+                return .uncertain(err)
+            }
+            guard let rawVal = raw else {
+                return .children([])
+            }
+            guard let arr = rawVal as? [AnyObject] else {
+                return .uncertain(.illegalArgument)
+            }
+            let children = arr.compactMap { axAsElement($0) }
+            if children.count != arr.count {
+                return .uncertain(.illegalArgument)
+            }
+            return .children(children)
         }
-        // 无 AXIdentifier 时才检查明确的停止生成描述/标题（对不支持该属性的按钮安全忽略）
-        let descVal: String
-        switch axReadString(el, kAXDescriptionAttribute) {
-        case .value(let d):
-            descVal = d
-        case .missing, .failure(.attributeUnsupported):
-            descVal = ""
-        case .failure(let err):
-            return .uncertain(err)
-        }
-        let titleVal: String
-        switch axReadString(el, kAXTitleAttribute) {
-        case .value(let t):
-            titleVal = t
-        case .missing, .failure(.attributeUnsupported):
-            titleVal = ""
-        case .failure(let err):
-            return .uncertain(err)
-        }
-        return .matched(isStopButtonMatch(identifier: identVal, description: descVal, title: titleVal))
-    })
+    )
+
+    switch res {
+    case .found(let el):
+        return .found(el)
+    case .notFound:
+        return .notFound
+    case .uncertain(let err):
+        return .uncertain(err)
+    }
 }
 
 /// 严格三态探测 stop_button：任一层内容容器或深层子节点/属性读取遇 AXError 均返回 nil（不确定），绝不误判“无停止按钮”！
@@ -1139,7 +1359,8 @@ func renameConversationExplicit(
     _ axApp: AXUIElement,
     app: NSRunningApplication? = nil,
     convId: String,
-    title: String
+    title: String,
+    retryAfterUnconfirmedTitle: Bool = false
 ) -> (ok: Bool, appliedTitle: String?, sidebarDesc: String?, warning: String?, modalDismissed: Bool?, modalDiagnostic: String?) {
     let cleanTitle = sanitizeSlotTitle(title)
     guard !cleanTitle.isEmpty else {
@@ -1402,7 +1623,8 @@ func renameConversationExplicit(
 
     // 4. 弹窗已关闭，等待侧边栏标题刷新
     var latestDesc: String? = nil
-    let updated = waitUntil(timeoutSec: 3.0, intervalMs: 100) {
+    let titleConfirmTimeout = retryAfterUnconfirmedTitle ? 4.0 : 3.0
+    let updated = waitUntil(timeoutSec: titleConfirmTimeout, intervalMs: 100) {
         guard let mwNow = getMainWindow(axApp) else { return false }
         guard findModalDialogs(axApp).isEmpty else { return false }
         if let cur = findSidebarConversationById(mwNow, convId: convId) {
@@ -1416,12 +1638,19 @@ func renameConversationExplicit(
         return (true, cleanTitle, latestDesc, nil, preModal.hadModal ? true : nil, preModal.diagnostic)
     }
 
+    // Gemini can publish its generated title after the first Rename dialog closes.
+    // Reopen only this conversation's editor and confirm its title again.
+    if retryAfterUnconfirmedTitle && findModalDialogs(axApp).isEmpty {
+        modalMayBeOpen = false
+        return renameConversationExplicit(axApp, app: app, convId: convId, title: cleanTitle)
+    }
+
     let cleanup = dismissModalDialogStrict(axApp, app: app, allowEscapeKey: true)
     return (
         false,
         nil,
         latestDesc ?? item.desc,
-        "提交重命名后未在 3.0s 内确认侧边栏标题刷新",
+        "提交重命名后未在 \(titleConfirmTimeout)s 内确认侧边栏标题刷新",
         cleanup.hadModal ? cleanup.dismissed : (preModal.hadModal ? true : nil),
         cleanup.diagnostic ?? preModal.diagnostic
     )

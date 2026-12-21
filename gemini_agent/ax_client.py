@@ -503,6 +503,8 @@ class AXClient:
         mount_dir: str,
         project_dir: str,
         slot_name: str = "",
+        expected_account: str = "",
+        retry_rename: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """显式建槽维护接口：允许传 explicit-setup 策略并可选指定槽位显示名称。"""
         args = [
@@ -517,7 +519,11 @@ class AXClient:
         clean_name = str(slot_name or "").strip()
         if clean_name:
             args.extend(["--name", clean_name])
-        return self.invoke(args, timeout_sec=60.0)
+        if expected_account:
+            args.extend(["--expected-account", expected_account])
+        if retry_rename:
+            args.append("--retry-rename")
+        return self.invoke(args, timeout_sec=90.0 if retry_rename else 60.0)
 
     def rename_slot(
         self,
