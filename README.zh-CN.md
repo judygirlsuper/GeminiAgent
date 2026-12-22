@@ -178,6 +178,7 @@ python3 -m gemini_agent.cli daemon stop --json
 - **同会话追问**：“接着刚才那个 `conv_id` 追问它：如果改成异步队列，改动范围有多大？”
 
 > **进阶提效（可选）**：
+> - 将仓库内的 `skills/ga` 软链接到各宿主全局 Skills 目录（如 `~/.gemini/config/skills/ga`、`~/.claude/skills/ga`、`~/.grok/skills/ga`、`~/.agents/skills/ga`、`~/.codex/skills/ga`、`~/.kimi-code/skills/ga`），即可在对话框或 CLI 直接输入 `/ga <任务>`（Codex 下用 `$ga <任务>`）一键委派给 `gemini-agent`。
 > - 可在宿主的全局 Skills 目录编写轻量引导规范（例如统一约束“默认异步 `submit`、只读 `isolation: none`、改代码 `isolation: worktree`”），Antigravity 与 Claude Code 可通过目录软链接共享同一份 `SKILL.md`。
 > - 在 Claude Code 中也可在 `~/.claude/agents/gemini-worker.md` 定义一个轻量模型子代理（仅白名单开放 9 个 `mcp__gemini-agent__*` 工具，托管等待走 `dispatch`/`followup`），用于在独立子上下文内消化长报告与大补丁。
 
