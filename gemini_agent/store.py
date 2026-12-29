@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from gemini_agent.config import GuardrailConfig, canonical_path, ensure_private_dir, format_cli_command
+from gemini_agent.win_compat import IS_WINDOWS
+
+if IS_WINDOWS:
+    from gemini_agent.win_compat import restrict_win_file_acl
 from gemini_agent.models import (
     ExitCode,
     GuardrailDecision,
@@ -177,7 +181,10 @@ class StateStore:
             p = Path(str(self.db_path) + suffix)
             if p.exists():
                 try:
-                    os.chmod(p, 0o600)
+                    if IS_WINDOWS:
+                        restrict_win_file_acl(p)
+                    else:
+                        os.chmod(p, 0o600)
                 except OSError:
                     pass
 

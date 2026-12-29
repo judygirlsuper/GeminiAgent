@@ -63,31 +63,47 @@ def _parse_dev_ino_pair(raw: Any) -> Optional[tuple[int, int]]:
     return None
 
 
+from gemini_agent.win_compat import IS_WINDOWS
+
 def evaluate_ax_check_result(rc_chk: int, data_chk: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """共享的 AX 运行态预检判定（供 MCP 停机态预检与 Scheduler 入队前预检复用，杜绝漂移）。"""
+    """共享的 AX/UIA 运行态预检判定（供 MCP 停机态预检与 Scheduler 入队前预检复用，杜绝漂移）。"""
     if data_chk.get("trusted") is False:
         return {
             "ok": False,
             "code": int(ExitCode.MISSING_ACCESSIBILITY),
             "error": str(
                 data_chk.get("error")
-                or "macOS Accessibility permission is required for the host app in System Settings -> Privacy & Security -> Accessibility."
+                or (
+                    "Windows UIA cannot access Gemini.exe (possible UIPI elevation mismatch). Run both with the same privilege level."
+                    if IS_WINDOWS
+                    else "macOS Accessibility permission is required for the host app in System Settings -> Privacy & Security -> Accessibility."
+                )
             ),
             "host_app": data_chk.get("host_app"),
-            "remediation_command": 'open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"',
+            **({} if IS_WINDOWS else {"remediation_command": 'open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"'}),
         }
     if data_chk.get("gemini_installed") is False:
         return {
             "ok": False,
             "code": int(ExitCode.APP_UNAVAILABLE),
-            "error": str(data_chk.get("error") or "/Applications/Gemini.app is not installed."),
+            "error": str(
+                data_chk.get("error")
+                or (
+                    "Windows Gemini.exe is not installed at %LOCALAPPDATA%\\Google\\Gemini\\Gemini.exe."
+                    if IS_WINDOWS
+                    else "/Applications/Gemini.app is not installed."
+                )
+            ),
         }
     if data_chk.get("gemini_running") is False:
         return {
             "ok": False,
             "code": int(ExitCode.APP_UNAVAILABLE),
             "error": (
-                "Gemini.app is not running (strict-background mode never auto-launches apps). "
+                "Gemini.exe is not running (strict-background mode never auto-launches apps). "
+                "Please open Gemini and keep its main window un-minimized in the background with the left sidebar expanded."
+                if IS_WINDOWS
+                else "Gemini.app is not running (strict-background mode never auto-launches apps). "
                 "Please open Gemini.app and keep its main window and left sidebar visible."
             ),
         }
@@ -95,7 +111,11 @@ def evaluate_ax_check_result(rc_chk: int, data_chk: dict[str, Any]) -> Optional[
         return {
             "ok": False,
             "code": int(ExitCode.APP_UNAVAILABLE),
-            "error": "Gemini.app main window is unavailable. Please open a Gemini.app window (it can stay in the background).",
+            "error": (
+                "Gemini main window is unavailable or minimized/hidden to tray. Please restore the Gemini window (it can stay behind other windows)."
+                if IS_WINDOWS
+                else "Gemini.app main window is unavailable. Please open a Gemini.app window (it can stay in the background)."
+            ),
         }
     if data_chk.get("sidebar_visible") is False:
         return {

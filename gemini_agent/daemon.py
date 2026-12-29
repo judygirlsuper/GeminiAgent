@@ -8,10 +8,11 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import hmac
 import json
 import math
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -20,9 +21,16 @@ import time
 from pathlib import Path
 from typing import Any, Optional, TextIO
 
-from gemini_agent.config import AgentConfig, atomic_write_bytes, ensure_private_dir
+from gemini_agent.config import AgentConfig, atomic_write_bytes, atomic_write_json, ensure_private_dir
 from gemini_agent.models import ExitCode, IsolationMode, ToolApprovalMode
 from gemini_agent.scheduler import TaskScheduler, normalize_slot_prefix
+from gemini_agent.win_compat import (
+    IS_WINDOWS,
+    acquire_file_lock,
+    detached_popen_kwargs,
+    is_reparse_point_path,
+    release_file_lock,
+)
 
 # 调大 StreamReader 读取上限至 16 MiB（避免 Python 3.9 默认 64 KiB 上限在长任务书时崩溃）
 MAX_IPC_LINE_BYTES = 16 * 1024 * 1024
@@ -68,6 +76,8 @@ class SupervisorDaemon:
         self._stop_event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._lock_file: Optional[TextIO] = None
         self._bound_sock_stat: Optional[tuple[int, int]] = None
+        self._auth_token: str = ""
+        self._bound_port: int = 0
         self._last_activity_mono: float = time.monotonic()
         self._active_rpc_clients: int = 0
         self._idle_watch_task: Optional[asyncio.Task[None]] = None
@@ -82,11 +92,29 @@ class SupervisorDaemon:
     def _acquire_instance_lock(self) -> None:
         ensure_private_dir(self.config.state_dir, 0o700)
         lock_path = self.config.daemon_lock_path
+        if IS_WINDOWS:
+            if is_reparse_point_path(lock_path):
+                raise RuntimeError(f"锁文件为 Reparse Point，拒绝启动：{lock_path}")
+            lf = lock_path.open("a+", encoding="utf-8")
+            try:
+                acquire_file_lock(lf, non_blocking=True)
+            except BlockingIOError as exc:
+                lf.close()
+                raise RuntimeError(f"同状态目录已有另一守护进程实例正在运行（lock={lock_path}）") from exc
+            except BaseException:
+                lf.close()
+                raise
+            lf.seek(0)
+            lf.truncate()
+            lf.write(f"{os.getpid()}\n")
+            lf.flush()
+            self._lock_file = lf
+            return
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         os.chmod(lock_path, 0o600)
         lf = os.fdopen(fd, "r+", encoding="utf-8")
         try:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_file_lock(lf, non_blocking=True)
             # 校验已加锁 FD 与当前路径 inode 一致，防锁文件被替换后形成双实例！
             st_fd = os.fstat(lf.fileno())
             st_path = os.lstat(str(lock_path))
@@ -106,6 +134,8 @@ class SupervisorDaemon:
 
     @staticmethod
     def _is_socket_alive(sock_path: Path) -> bool:
+        if IS_WINDOWS:
+            return False
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(0.5)
         try:
@@ -122,7 +152,7 @@ class SupervisorDaemon:
     def _release_instance_lock(self) -> None:
         if self._lock_file is not None:
             try:
-                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                release_file_lock(self._lock_file)
             except OSError:
                 pass
             try:
@@ -135,28 +165,53 @@ class SupervisorDaemon:
         self._get_stop_event()
         self._acquire_instance_lock()
         try:
-            sock_path = self.config.socket_path
-            if sock_path.exists() or sock_path.is_symlink():
-                # 双保险：即便锁文件曾被外部删改，若现有 socket 仍有活实例监听则绝不 unlink 覆盖！
-                if not sock_path.is_symlink() and self._is_socket_alive(sock_path):
-                    raise RuntimeError(f"检测到已有活跃守护进程监听 {sock_path}，拒绝覆盖启动双实例")
-                sock_path.unlink()
-            await self.scheduler.startup()
-            old_umask = os.umask(0o177)
-            try:
-                self._server = await asyncio.start_unix_server(
+            if IS_WINDOWS:
+                await self.scheduler.startup()
+                self._auth_token = secrets.token_hex(32)
+                self._server = await asyncio.start_server(
                     self._handle_client,
-                    path=str(sock_path),
+                    host="127.0.0.1",
+                    port=0,
                     limit=MAX_IPC_LINE_BYTES,
                 )
-            finally:
-                os.umask(old_umask)
-            # fail-closed：私有 socket 权限设置与验证失败则拒绝启动
-            os.chmod(sock_path, 0o600)
-            st = os.lstat(str(sock_path))
-            if (st.st_mode & 0o077) != 0:
-                raise PermissionError(f"socket 权限非私有：{oct(st.st_mode & 0o777)}")
-            self._bound_sock_stat = (st.st_dev, st.st_ino)
+                sockets = self._server.sockets or []
+                if not sockets:
+                    raise RuntimeError("Windows loopback IPC server failed to bind a local port")
+                self._bound_port = int(sockets[0].getsockname()[1])
+                atomic_write_json(
+                    self.config.daemon_endpoint_path,
+                    {
+                        "host": "127.0.0.1",
+                        "port": self._bound_port,
+                        "token": self._auth_token,
+                        "pid": os.getpid(),
+                    },
+                    mode=0o600,
+                    private_parent=True,
+                )
+            else:
+                sock_path = self.config.socket_path
+                if sock_path.exists() or sock_path.is_symlink():
+                    # 双保险：即便锁文件曾被外部删改，若现有 socket 仍有活实例监听则绝不 unlink 覆盖！
+                    if not sock_path.is_symlink() and self._is_socket_alive(sock_path):
+                        raise RuntimeError(f"检测到已有活跃守护进程监听 {sock_path}，拒绝覆盖启动双实例")
+                    sock_path.unlink()
+                await self.scheduler.startup()
+                old_umask = os.umask(0o177)
+                try:
+                    self._server = await asyncio.start_unix_server(
+                        self._handle_client,
+                        path=str(sock_path),
+                        limit=MAX_IPC_LINE_BYTES,
+                    )
+                finally:
+                    os.umask(old_umask)
+                # fail-closed：私有 socket 权限设置与验证失败则拒绝启动
+                os.chmod(sock_path, 0o600)
+                st = os.lstat(str(sock_path))
+                if (st.st_mode & 0o077) != 0:
+                    raise PermissionError(f"socket 权限非私有：{oct(st.st_mode & 0o777)}")
+                self._bound_sock_stat = (st.st_dev, st.st_ino)
             atomic_write_bytes(
                 self.config.daemon_pid_path,
                 f"{os.getpid()}\n".encode("utf-8"),
@@ -249,16 +304,26 @@ class SupervisorDaemon:
             await self._server.wait_closed()
             self._server = None
         await self.scheduler.shutdown()
-        # 仅当当前 socket 的 (st_dev, st_ino) 确属本实例绑定时才删除，绝不误删新实例 socket！
-        sock_path = self.config.socket_path
-        if self._bound_sock_stat is not None:
+        if IS_WINDOWS:
+            ep_path = self.config.daemon_endpoint_path
             try:
-                st = os.lstat(str(sock_path))
-                if (st.st_dev, st.st_ino) == self._bound_sock_stat:
-                    sock_path.unlink()
-            except OSError:
+                if ep_path.is_file() and not is_reparse_point_path(ep_path):
+                    ep = json.loads(ep_path.read_text(encoding="utf-8"))
+                    if isinstance(ep, dict) and ep.get("pid") == os.getpid():
+                        ep_path.unlink()
+            except (OSError, ValueError):
                 pass
-            self._bound_sock_stat = None
+        else:
+            # 仅当当前 socket 的 (st_dev, st_ino) 确属本实例绑定时才删除，绝不误删新实例 socket！
+            sock_path = self.config.socket_path
+            if self._bound_sock_stat is not None:
+                try:
+                    st = os.lstat(str(sock_path))
+                    if (st.st_dev, st.st_ino) == self._bound_sock_stat:
+                        sock_path.unlink()
+                except OSError:
+                    pass
+                self._bound_sock_stat = None
         pid_path = self.config.daemon_pid_path
         try:
             if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
@@ -289,7 +354,14 @@ class SupervisorDaemon:
                 except Exception as exc:
                     resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Invalid RPC request: {exc}"}
                 else:
-                    resp = await self._dispatch_rpc(req)
+                    if IS_WINDOWS:
+                        supplied = req.get("auth_token")
+                        if not isinstance(supplied, str) or not self._auth_token or not hmac.compare_digest(supplied, self._auth_token):
+                            resp = {"ok": False, "code": int(ExitCode.CALLER_FORBIDDEN), "error": "Invalid or missing daemon auth_token."}
+                        else:
+                            resp = await self._dispatch_rpc(req)
+                    else:
+                        resp = await self._dispatch_rpc(req)
                 self._last_activity_mono = time.monotonic()
                 writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
                 await writer.drain()
@@ -521,13 +593,36 @@ def _detect_outermost_host_app() -> str:
 
 
 class DaemonClient:
-    """CLI 与 MCP Server 复用的轻量 UDS 异步客户端（支持按需独立会话拉起 Daemon）。"""
+    """CLI 与 MCP Server 复用的轻量异步 IPC 客户端（POSIX UDS / Windows loopback+token）。"""
 
     def __init__(self, config: AgentConfig):
         self.config = config
 
+    def _read_win_endpoint(self) -> Optional[dict[str, Any]]:
+        ep_path = self.config.daemon_endpoint_path
+        if not ep_path.is_file() or is_reparse_point_path(ep_path):
+            return None
+        try:
+            data = json.loads(ep_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("host") != "127.0.0.1":
+            return None
+        port = data.get("port")
+        token = data.get("token")
+        if not isinstance(port, int) or port <= 0 or port > 65535:
+            return None
+        if not isinstance(token, str) or len(token) < 32:
+            return None
+        return data
+
     async def ping(self, timeout_sec: float = 2.0) -> Optional[dict[str, Any]]:
-        if not self.config.socket_path.exists():
+        if IS_WINDOWS:
+            if self._read_win_endpoint() is None:
+                return None
+        elif not self.config.socket_path.exists():
             return None
         try:
             return await self.call("ping", {}, timeout_sec=timeout_sec, auto_start=False)
@@ -556,21 +651,22 @@ class DaemonClient:
             env["GEMINI_AGENT_HOST_APP"] = host_app_hint
         if self.config.helper_bin_override is not None:
             env["GEMINI_AGENT_HELPER_BIN"] = str(self.config.helper_bin_override)
-        # 脱离当前进程会话独立常驻，防止 MCP stdio 关闭时被 SIGTERM/SIGHUP 连带杀掉
+        # 脱离当前进程会话独立常驻，防止 MCP stdio 关闭时连带终止
         subprocess.Popen(
             [sys.executable, "-m", "gemini_agent.daemon", "--state-dir", str(self.config.state_dir)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
             env=env,
+            **detached_popen_kwargs(),
         )
         deadline = time.monotonic() + startup_timeout_sec
         while time.monotonic() < deadline:
             if await self.ping(timeout_sec=1.0) is not None:
                 return
             await asyncio.sleep(0.1)
-        raise RuntimeError(f"Failed to start local supervisor daemon (socket={self.config.socket_path})")
+        ep_desc = self.config.daemon_endpoint_path if IS_WINDOWS else self.config.socket_path
+        raise RuntimeError(f"Failed to start local supervisor daemon (endpoint={ep_desc})")
 
     async def call(
         self,
@@ -582,13 +678,27 @@ class DaemonClient:
     ) -> dict[str, Any]:
         if auto_start:
             await self.ensure_running()
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(str(self.config.socket_path), limit=MAX_IPC_LINE_BYTES),
-            timeout=min(5.0, timeout_sec),
-        )
+        if IS_WINDOWS:
+            ep = self._read_win_endpoint()
+            if ep is None:
+                raise RuntimeError(f"Daemon endpoint file missing or invalid: {self.config.daemon_endpoint_path}")
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ep["host"], ep["port"], limit=MAX_IPC_LINE_BYTES),
+                timeout=min(5.0, timeout_sec),
+            )
+            auth_token = ep["token"]
+        else:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(self.config.socket_path), limit=MAX_IPC_LINE_BYTES),
+                timeout=min(5.0, timeout_sec),
+            )
+            auth_token = ""
         try:
             wire_params = {} if params is None else params
-            payload = json.dumps({"method": method, "params": wire_params}, ensure_ascii=False, allow_nan=False) + "\n"
+            msg_obj: dict[str, Any] = {"method": method, "params": wire_params}
+            if IS_WINDOWS:
+                msg_obj["auth_token"] = auth_token
+            payload = json.dumps(msg_obj, ensure_ascii=False, allow_nan=False) + "\n"
             writer.write(payload.encode("utf-8"))
             await writer.drain()
             raw = await asyncio.wait_for(reader.readline(), timeout=timeout_sec)

@@ -1,6 +1,7 @@
 """交付协议安全边界（防软链接/质量正则修复/不可变快照）与 Git Worktree 完整导出测试。"""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -69,19 +70,20 @@ class TestProtocolAndWorktree(unittest.TestCase):
         )
         self.assertTrue(bundle_in.ipc_inside_repo)
 
-        # 伪造软链接指向仓库外敏感文件 -> 必须被拒绝
-        secret = self.tmp / "secret.txt"
-        secret.write_text("TOP_SECRET\nDONE:t1:a1\n", encoding="utf-8")
-        bundle.result_path.symlink_to(secret)
-        ok, reason, content = check_result_delivered(
-            bundle.result_path,
-            ipc_root=bundle.ipc_root,
-            task_id="t1",
-            attempt_id="a1",
-        )
-        self.assertFalse(ok)
-        self.assertIn("unsafe_result_file", reason)
-        self.assertEqual(content, "")
+        # 伪造软链接指向仓库外敏感文件 -> 必须被拒绝（Windows 非管理员/未开开发者模式不支持文件 symlink，由 test_windows_compat 覆盖 NTFS Junction）
+        if os.name == "posix":
+            secret = self.tmp / "secret.txt"
+            secret.write_text("TOP_SECRET\nDONE:t1:a1\n", encoding="utf-8")
+            bundle.result_path.symlink_to(secret)
+            ok, reason, content = check_result_delivered(
+                bundle.result_path,
+                ipc_root=bundle.ipc_root,
+                task_id="t1",
+                attempt_id="a1",
+            )
+            self.assertFalse(ok)
+            self.assertIn("unsafe_result_file", reason)
+            self.assertEqual(content, "")
 
     def test_done_marker_rejects_empty_body_and_quality_regex_fixed(self) -> None:
         bundle = prepare_ipc_bundle(

@@ -1,7 +1,6 @@
-"""Swift AX 助手编译、并发安全替换、哈希/架构校验与结构化 JSON 调用封装。"""
+"""原生助手（macOS Swift AX / Windows C# UIA）编译、并发安全替换、哈希/架构校验与结构化 JSON 调用封装。"""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -16,10 +15,20 @@ from typing import Any, Optional
 
 from gemini_agent.config import AgentConfig, atomic_write_bytes, ensure_private_dir
 from gemini_agent.models import ExitCode, RunPolicy
+from gemini_agent.win_compat import (
+    IS_WINDOWS,
+    acquire_file_lock,
+    detached_popen_kwargs,
+    hidden_popen_kwargs,
+    is_pid_alive,
+    is_reparse_point_path,
+    release_file_lock,
+)
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 NATIVE_DIR = PACKAGE_ROOT / "native"
-DEFAULT_HELPER_BIN = PACKAGE_ROOT / "bin" / "gemini-agent-ax"
+NATIVE_WIN_DIR = PACKAGE_ROOT / "native_win"
+DEFAULT_HELPER_BIN = PACKAGE_ROOT / "bin" / ("gemini-agent-uia.exe" if IS_WINDOWS else "gemini-agent-ax")
 SWIFT_SOURCES = (
     "Models.swift",
     "UISelectors.swift",
@@ -30,6 +39,16 @@ SWIFT_SOURCES = (
     "PolicyAndConfirm.swift",
     "Main.swift",
 )
+CSHARP_SOURCES = (
+    "Models.cs",
+    "UISelectors.cs",
+    "AccountAndFolders.cs",
+    "UiaCore.cs",
+    "WindowAndSidebar.cs",
+    "Submission.cs",
+    "PolicyAndConfirm.cs",
+    "Program.cs",
+)
 
 _MACOS_TOOLCHAIN_SWIFTC_CANDIDATES = (
     "/var/db/xcode_select_link/usr/bin/swiftc",
@@ -39,8 +58,25 @@ _MACOS_TOOLCHAIN_SWIFTC_CANDIDATES = (
 )
 
 
+def resolve_working_csc() -> Optional[str]:
+    """解析 Windows 系统自带 .NET Framework 4.8 C# 编译器 (csc.exe)。"""
+    if not IS_WINDOWS:
+        return None
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidates = [
+        Path(sys_root) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+        Path(sys_root) / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("csc")
+
+
 def resolve_working_swiftc() -> Optional[str]:
-    """解析真正可用的 swiftc 路径（避免未安装 Xcode CLT 时 /usr/bin/swiftc xcselect 占位桩假阳性并触发系统弹窗）。"""
+    """解析真正可用的原生编译器（Windows 返回 csc.exe；macOS 返回 swiftc 并避开 xcselect 占位桩）。"""
+    if IS_WINDOWS:
+        return resolve_working_csc()
     swiftc = shutil.which("swiftc")
     if not swiftc:
         return None
@@ -60,8 +96,12 @@ def resolve_working_swiftc() -> Optional[str]:
 
 def compute_native_source_digest() -> str:
     h = hashlib.sha256()
-    for name in SWIFT_SOURCES:
-        p = NATIVE_DIR / name
+    if IS_WINDOWS:
+        src_dir, sources = NATIVE_WIN_DIR, CSHARP_SOURCES
+    else:
+        src_dir, sources = NATIVE_DIR, SWIFT_SOURCES
+    for name in sources:
+        p = src_dir / name
         if p.is_file():
             h.update(name.encode("utf-8"))
             h.update(b"\x00")
@@ -71,6 +111,8 @@ def compute_native_source_digest() -> str:
 
 
 def _matches_host_arch(binary: Path) -> bool:
+    if IS_WINDOWS:
+        return True
     host_arch = platform.machine()
     lipo = shutil.which("lipo")
     if not host_arch or not lipo:
@@ -83,6 +125,8 @@ def _matches_host_arch(binary: Path) -> bool:
 
 
 def _is_quarantined(binary: Path) -> bool:
+    if IS_WINDOWS:
+        return False
     xattr = shutil.which("xattr")
     if not xattr:
         return False
@@ -94,7 +138,7 @@ def _is_quarantined(binary: Path) -> bool:
 
 
 class AXClient:
-    """对原生 gemini-agent-ax 二进制的强类型封装。"""
+    """对原生助手（macOS gemini-agent-ax / Windows gemini-agent-uia.exe）的强类型封装。"""
 
     def __init__(self, config: AgentConfig):
         self.config = config
@@ -103,7 +147,8 @@ class AXClient:
     def _target_binary_path(self) -> Path:
         if self.config.helper_bin_override is not None:
             return self.config.helper_bin_override
-        return self.config.state_dir / "bin" / "gemini-agent-ax"
+        name = "gemini-agent-uia.exe" if IS_WINDOWS else "gemini-agent-ax"
+        return self.config.state_dir / "bin" / name
 
     def _build_status_path(self) -> Path:
         return self.config.state_dir / "build-status.json"
@@ -140,24 +185,7 @@ class AXClient:
 
     @staticmethod
     def _is_pid_alive(pid: Any) -> bool:
-        if not isinstance(pid, int) or pid <= 1:
-            return False
-        # 若该 PID 是当前进程的直接子进程且已退出，非阻塞回收其僵尸态并立即判定为已终止
-        try:
-            wpid, _ = os.waitpid(pid, os.WNOHANG)
-            if wpid == pid:
-                return False
-        except ChildProcessError:
-            pass
-        except OSError:
-            pass
-        try:
-            os.kill(pid, 0)
-            return True
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        return is_pid_alive(pid)
 
     def read_build_status(self) -> Optional[dict[str, Any]]:
         """只读读取私有 state_dir 下的原生助手编译状态（顺带回收本实例持有的已退出后台编译子进程）。"""
@@ -204,7 +232,11 @@ class AXClient:
         if self.is_binary_ready():
             return {"started": False, "ready": True}
         if not resolve_working_swiftc():
-            msg = "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
+            msg = (
+                ".NET Framework 4.8 C# compiler (csc.exe) not found."
+                if IS_WINDOWS
+                else "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
+            )
             self._write_build_status("failed", reason="missing_swiftc", error=msg)
             return {"started": False, "ready": False, "failed": True, "reason": "missing_swiftc", "error": msg}
 
@@ -244,8 +276,8 @@ class AXClient:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
             env=env,
+            **detached_popen_kwargs(),
         )
         self._bg_proc = proc
         return {"started": True, "ready": False, "pid": proc.pid}
@@ -257,26 +289,26 @@ class AXClient:
         expected_digest = compute_native_source_digest()
 
         def _up_to_date(target: Path) -> bool:
-            if not target.is_file() or target.is_symlink():
+            if not target.is_file() or is_reparse_point_path(target):
                 return False
             if not _matches_host_arch(target):
                 return False
             if _is_quarantined(target):
                 return False
             df = target.with_suffix(".sha256")
-            if df.is_file() and not df.is_symlink():
+            if df.is_file() and not is_reparse_point_path(df):
                 try:
                     return df.read_text(encoding="utf-8").strip() == expected_digest
                 except OSError:
                     return False
             return False
 
-        # 安全红线：编译缓存与生成的 Mach-O 二进制一律严格隔离在用户私有 state_dir (0700) 内，
-        # 绝不使用公共 /tmp 模块缓存，也绝不向已安装的包目录写入可执行文件。
+        # 安全红线：编译缓存与生成的原生二进制一律严格隔离在用户私有 state_dir 内，
+        # 绝不使用公共临时目录，也绝不向已安装的包目录写入可执行文件。
         ensure_private_dir(self.config.state_dir, 0o700)
         bin_dir = self.config.state_dir / "bin"
         ensure_private_dir(bin_dir, 0o700)
-        bin_path = bin_dir / "gemini-agent-ax"
+        bin_path = bin_dir / ("gemini-agent-uia.exe" if IS_WINDOWS else "gemini-agent-ax")
         if _up_to_date(bin_path):
             return bin_path
 
@@ -285,65 +317,117 @@ class AXClient:
 
         ensure_private_dir(self.config.build_lock_path.parent, 0o700)
         with self.config.build_lock_path.open("a+") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            acquire_file_lock(lf)
             try:
                 if _up_to_date(bin_path):
                     self._write_build_status("ready")
                     return bin_path
-                swiftc = resolve_working_swiftc()
-                if not swiftc:
-                    msg = "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
+                compiler = resolve_working_swiftc()
+                if not compiler:
+                    msg = (
+                        ".NET Framework 4.8 C# compiler (csc.exe) not found."
+                        if IS_WINDOWS
+                        else "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
+                    )
                     self._write_build_status("failed", reason="missing_swiftc", error=msg)
                     raise RuntimeError(msg)
                 self._write_build_status("building", pid=os.getpid())
                 ensure_private_dir(bin_dir, 0o700)
-                ensure_private_dir(mod_cache, 0o700)
-                fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-ax.", suffix=".tmp", dir=str(bin_dir))
-                os.close(fd)
-                tmp_bin = Path(tmp_name)
-                try:
-                    src_files = [str(NATIVE_DIR / name) for name in SWIFT_SOURCES]
-                    res = subprocess.run(
-                        [
-                            swiftc,
-                            "-O",
-                            "-module-cache-path",
-                            str(mod_cache),
-                            "-framework",
-                            "Cocoa",
-                            "-framework",
-                            "ApplicationServices",
-                            "-lsqlite3",
-                            *src_files,
-                            "-o",
-                            str(tmp_bin),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=300,
-                    )
-                    if res.returncode != 0:
-                        detail = (res.stderr or res.stdout).strip()
-                        msg = f"Failed to compile gemini-agent-ax:\n{detail}"
-                        self._write_build_status("failed", reason="compile_failed", error=msg)
-                        raise RuntimeError(msg)
-                    os.chmod(tmp_bin, 0o700)
-                    os.replace(str(tmp_bin), str(bin_path))
-                    atomic_write_bytes(
-                        digest_file,
-                        (expected_digest + "\n").encode("utf-8"),
-                        mode=0o600,
-                        private_parent=True,
-                    )
-                    self._write_build_status("ready")
-                finally:
-                    if tmp_bin.exists():
-                        try:
-                            tmp_bin.unlink()
-                        except OSError:
-                            pass
+                if IS_WINDOWS:
+                    fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-uia.", suffix=".exe", dir=str(bin_dir))
+                    os.close(fd)
+                    tmp_bin = Path(tmp_name)
+                    try:
+                        src_files = [str(NATIVE_WIN_DIR / name) for name in CSHARP_SOURCES]
+                        res = subprocess.run(
+                            [
+                                compiler,
+                                "/nologo",
+                                "/optimize+",
+                                "/platform:anycpu",
+                                "/target:exe",
+                                f"/out:{tmp_bin}",
+                                "/reference:System.dll",
+                                "/reference:System.Core.dll",
+                                "/reference:System.Runtime.Serialization.dll",
+                                "/reference:System.Xml.dll",
+                                "/reference:System.Web.Extensions.dll",
+                                *src_files,
+                            ],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=120,
+                            **hidden_popen_kwargs(),
+                        )
+                        if res.returncode != 0:
+                            detail = (res.stderr or res.stdout).strip()
+                            msg = f"Failed to compile gemini-agent-uia.exe:\n{detail}"
+                            self._write_build_status("failed", reason="compile_failed", error=msg)
+                            raise RuntimeError(msg)
+                        os.replace(str(tmp_bin), str(bin_path))
+                        atomic_write_bytes(
+                            digest_file,
+                            (expected_digest + "\n").encode("utf-8"),
+                            mode=0o600,
+                            private_parent=True,
+                        )
+                        self._write_build_status("ready")
+                    finally:
+                        if tmp_bin.exists():
+                            try:
+                                tmp_bin.unlink()
+                            except OSError:
+                                pass
+                else:
+                    ensure_private_dir(mod_cache, 0o700)
+                    fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-ax.", suffix=".tmp", dir=str(bin_dir))
+                    os.close(fd)
+                    tmp_bin = Path(tmp_name)
+                    try:
+                        src_files = [str(NATIVE_DIR / name) for name in SWIFT_SOURCES]
+                        res = subprocess.run(
+                            [
+                                compiler,
+                                "-O",
+                                "-module-cache-path",
+                                str(mod_cache),
+                                "-framework",
+                                "Cocoa",
+                                "-framework",
+                                "ApplicationServices",
+                                "-lsqlite3",
+                                *src_files,
+                                "-o",
+                                str(tmp_bin),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=300,
+                        )
+                        if res.returncode != 0:
+                            detail = (res.stderr or res.stdout).strip()
+                            msg = f"Failed to compile gemini-agent-ax:\n{detail}"
+                            self._write_build_status("failed", reason="compile_failed", error=msg)
+                            raise RuntimeError(msg)
+                        os.chmod(tmp_bin, 0o700)
+                        os.replace(str(tmp_bin), str(bin_path))
+                        atomic_write_bytes(
+                            digest_file,
+                            (expected_digest + "\n").encode("utf-8"),
+                            mode=0o600,
+                            private_parent=True,
+                        )
+                        self._write_build_status("ready")
+                    finally:
+                        if tmp_bin.exists():
+                            try:
+                                tmp_bin.unlink()
+                            except OSError:
+                                pass
             finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                release_file_lock(lf)
         return bin_path
 
     def invoke(
@@ -366,12 +450,16 @@ class AXClient:
         if env_extra:
             env.update(env_extra)
         try:
+            cmd = [sys.executable, str(binary)] + args if (IS_WINDOWS and binary.suffix.lower() == ".py") else [str(binary)] + args
             res = subprocess.run(
-                [str(binary)] + args,
+                cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=eff_timeout,
                 env=env,
+                **hidden_popen_kwargs(),
             )
         except subprocess.TimeoutExpired:
             return int(ExitCode.TIMEOUT), {

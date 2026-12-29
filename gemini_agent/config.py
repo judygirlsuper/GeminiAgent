@@ -8,23 +8,45 @@ import os
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Optional
 
 from gemini_agent.models import ToolApprovalMode
+from gemini_agent.win_compat import IS_WINDOWS, hidden_popen_kwargs, is_reparse_point_path, win_get_path_dev_ino
+
+if IS_WINDOWS:
+    from gemini_agent.win_compat import (
+        ensure_win_private_dir,
+        restrict_win_file_acl,
+        verify_win_private_path,
+    )
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_STATE_DIR = Path.home() / "Library" / "Application Support" / "gemini-agent" / "state"
-DEFAULT_GEMINI_APP_PATH = Path("/Applications/Gemini.app")
-DEFAULT_DIAGNOSTIC_LOG_DIR = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
-DEFAULT_CHATINFO_CACHE_ROOT = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
-DEFAULT_APP_SETTINGS_STORE = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "Data" / "app-settings.store"
-DEFAULT_LOCAL_MCP_STORE = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "Data" / "custom-local-mcp-servers.store"
-DEFAULT_ACCOUNT_CONFIG_PATH = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "account_config"
-DEFAULT_PLIST_PATH = Path.home() / "Library" / "Preferences" / "com.google.GeminiMacOS.plist"
+if IS_WINDOWS:
+    _LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    DEFAULT_STATE_DIR = _LOCAL_APPDATA / "gemini-agent" / "state"
+    DEFAULT_GEMINI_APP_PATH = _LOCAL_APPDATA / "Google" / "Gemini" / "Gemini.exe"
+    DEFAULT_DIAGNOSTIC_LOG_DIR = _LOCAL_APPDATA / "Google" / "Gemini" / "logs"
+    DEFAULT_CHATINFO_CACHE_ROOT = _LOCAL_APPDATA / "Google" / "Gemini" / "Config"
+    DEFAULT_APP_SETTINGS_STORE = _LOCAL_APPDATA / "Google" / "Gemini" / "Config" / "app-settings.store"
+    DEFAULT_LOCAL_MCP_STORE = _LOCAL_APPDATA / "Google" / "Gemini" / "Config" / "custom-local-mcp-servers.store"
+    DEFAULT_ACCOUNT_CONFIG_PATH = _LOCAL_APPDATA / "Google" / "Gemini" / "Config" / "account_config"
+    DEFAULT_PLIST_PATH = _LOCAL_APPDATA / "Gemini" / "connected_folders.json"
+    DEFAULT_CONNECTED_FOLDERS_JSON_PATH = DEFAULT_PLIST_PATH
+else:
+    DEFAULT_STATE_DIR = Path.home() / "Library" / "Application Support" / "gemini-agent" / "state"
+    DEFAULT_GEMINI_APP_PATH = Path("/Applications/Gemini.app")
+    DEFAULT_DIAGNOSTIC_LOG_DIR = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
+    DEFAULT_CHATINFO_CACHE_ROOT = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
+    DEFAULT_APP_SETTINGS_STORE = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "Data" / "app-settings.store"
+    DEFAULT_LOCAL_MCP_STORE = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "Data" / "custom-local-mcp-servers.store"
+    DEFAULT_ACCOUNT_CONFIG_PATH = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "account_config"
+    DEFAULT_PLIST_PATH = Path.home() / "Library" / "Preferences" / "com.google.GeminiMacOS.plist"
+    DEFAULT_CONNECTED_FOLDERS_JSON_PATH = DEFAULT_PLIST_PATH
 
 # 允许放进只读白名单的默认安全上限（防止误把明显破坏性工具误配进白名单，除非显式 --force-allow-unsafe）
 DANGEROUS_TOOL_PATTERNS = (
@@ -55,13 +77,19 @@ def canonical_path(raw: str | Path) -> str:
 
 def format_cli_command(*cli_args: str) -> str:
     """生成可在任意工作目录直接复制执行的 CLI 命令（自动带入当前包根目录 PYTHONPATH）。"""
+    if IS_WINDOWS:
+        tail = " ".join(subprocess.list2cmdline([str(a)]) for a in cli_args)
+        py_bin = subprocess.list2cmdline([sys.executable or "python"])
+        return f'$env:PYTHONPATH="{PACKAGE_ROOT}"; & {py_bin} -m gemini_agent.cli {tail}'.strip()
     pkg_quoted = shlex.quote(str(PACKAGE_ROOT))
     tail = " ".join(shlex.quote(str(a)) for a in cli_args)
     return f"PYTHONPATH={pkg_quoted} python3 -m gemini_agent.cli {tail}".strip()
 
 
 def ensure_private_dir(path: Path, mode: int = 0o700) -> Path:
-    """确保应用自有私有目录存在并强制设置且校验权限（fail-closed，拒绝符号链接）。"""
+    """确保应用自有私有目录存在并强制设置且校验权限（fail-closed，拒绝符号链接/Junction）。"""
+    if IS_WINDOWS:
+        return ensure_win_private_dir(path)
     if path.is_symlink():
         raise PermissionError(f"拒绝使用符号链接作为私有目录：{path}")
     path.mkdir(parents=True, exist_ok=True)
@@ -95,12 +123,23 @@ def atomic_write_bytes(
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(tmp_path, mode)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(str(tmp_path), str(path))
+        if IS_WINDOWS:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            if private_parent:
+                restrict_win_file_acl(tmp_path)
+            if is_reparse_point_path(path):
+                raise PermissionError(f"拒绝覆盖符号链接或 Reparse Point：{path}")
+            os.replace(str(tmp_path), str(path))
+        else:
+            os.chmod(tmp_path, mode)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(str(tmp_path), str(path))
     except BaseException:
         try:
             tmp_path.unlink()
@@ -161,8 +200,9 @@ class GuardrailConfig:
             except ValueError:
                 return default
 
+        default_conc = 1 if IS_WINDOWS else 2
         return cls(
-            max_concurrent_tasks=_int("GEMINI_AGENT_MAX_CONCURRENT", 2, 1, 16),
+            max_concurrent_tasks=_int("GEMINI_AGENT_MAX_CONCURRENT", default_conc, 1, 16),
             min_dispatch_interval_sec=_float("GEMINI_AGENT_MIN_DISPATCH_INTERVAL_SEC", 8.0, 0.0, 3600.0),
             max_tasks_per_hour=_int("GEMINI_AGENT_MAX_PER_HOUR", 20, 1, 1000),
             max_tasks_per_day=_int("GEMINI_AGENT_MAX_PER_DAY", 80, 1, 5000),
@@ -204,6 +244,10 @@ class AgentConfig:
     @property
     def socket_path(self) -> Path:
         return self.state_dir / "daemon.sock"
+
+    @property
+    def daemon_endpoint_path(self) -> Path:
+        return self.state_dir / "daemon.endpoint.json"
 
     @property
     def daemon_pid_path(self) -> Path:
@@ -271,8 +315,10 @@ class AgentConfig:
 
 
 def compute_project_dev_ino(project_dir: str) -> str:
-    """获取规范化项目目录当前的 dev:ino（使用 lstat 拒绝符号链接），供原生点击前现场核验。"""
+    """获取规范化项目目录当前的 dev:ino（拒绝符号链接/Junction），供原生点击前现场核验。"""
     canon = canonical_path(project_dir)
+    if IS_WINDOWS:
+        return win_get_path_dev_ino(canon)
     try:
         st = os.lstat(canon)
         if not stat.S_ISDIR(st.st_mode):
@@ -291,7 +337,10 @@ def compute_project_fingerprint(project_dir: str) -> str:
             ["git", "-C", canon, "rev-list", "--max-parents=0", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
+            **hidden_popen_kwargs(),
         )
         if res.returncode == 0:
             roots = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
@@ -332,7 +381,46 @@ class PolicyStore:
         self.policy_file = policy_file
 
     def _load_raw(self, *, strict: bool = False) -> dict[str, Any]:
-        """按私有文件安全边界读取策略文件：dirfd + O_NOFOLLOW + fstat 校验所有者、类型、链接数与 0600 权限。"""
+        """按私有文件安全边界读取策略文件：POSIX 使用 dirfd + O_NOFOLLOW + 0600；Windows 使用句柄钉住与 Reparse Point 拒绝。"""
+        if IS_WINDOWS:
+            from gemini_agent.win_compat import win_safe_read_regular_file
+
+            parent = self.policy_file.parent
+            if not parent.exists() and not is_reparse_point_path(parent):
+                return {"version": 1, "projects": {}}
+            try:
+                verify_win_private_path(parent, is_dir=True)
+            except PermissionError as exc:
+                if strict:
+                    raise ValueError(str(exc)) from exc
+                return {"version": 1, "projects": {}}
+            if not self.policy_file.exists() and not is_reparse_point_path(self.policy_file):
+                return {"version": 1, "projects": {}}
+            try:
+                raw_bytes = win_safe_read_regular_file(
+                    self.policy_file,
+                    root_dir=parent,
+                    dir_parts=(),
+                    file_name=self.policy_file.name,
+                    max_bytes=2 * 1024 * 1024,
+                    require_single_link=True,
+                )
+            except Exception as exc:
+                if strict:
+                    raise ValueError(f"策略文件安全校验失败：{exc}") from exc
+                return {"version": 1, "projects": {}}
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                if strict:
+                    raise ValueError(f"策略文件已损坏，拒绝覆盖（请先手动备份修复 {self.policy_file}）：{exc}") from exc
+                return {"version": 1, "projects": {}}
+            if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
+                if strict:
+                    raise ValueError(f"策略文件结构非法，拒绝覆盖（请先手动备份修复 {self.policy_file}）")
+                return {"version": 1, "projects": {}}
+            return data
+
         parent = self.policy_file.parent
         if not parent.exists() and not parent.is_symlink():
             return {"version": 1, "projects": {}}

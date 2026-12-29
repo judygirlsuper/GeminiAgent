@@ -8,6 +8,9 @@ build/
 .build/
 bin/gemini-agent-ax
 bin/gemini-agent-ax.sha256
+bin/gemini-agent-uia.exe
+bin/gemini-agent-uia.sha256
+*.pdb
 .DS_Store
 *.tmp
 .gemini-agent-ipc/

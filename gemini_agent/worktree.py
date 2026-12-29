@@ -23,6 +23,15 @@ from gemini_agent.protocol import (
     ensure_no_symlink_components,
     validate_safe_id,
 )
+from gemini_agent.win_compat import (
+    IS_WINDOWS,
+    hidden_popen_kwargs,
+    is_reparse_point_path,
+    win_get_path_dev_ino_tuple,
+)
+
+if IS_WINDOWS:
+    from gemini_agent.win_compat import win_remove_worktree_verified
 
 WORKTREE_ROOT_NAME = ".gemini-agent-worktrees"
 
@@ -89,12 +98,16 @@ def _run_git(
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
+    extra: dict[str, Any] = hidden_popen_kwargs()
+    if text:
+        extra.update({"encoding": "utf-8", "errors": "replace"})
     return subprocess.run(
         ["git", "-C", str(cwd)] + args,
         capture_output=True,
         text=text,
         env=merged_env,
         timeout=timeout,
+        **extra,
     )
 
 
@@ -182,13 +195,15 @@ def create_worktree(
     if info.get("is_dirty"):
         warnings.append(f"主仓库当时存在 {info['dirty_count']} 处未提交改动，本工作树严格基于 HEAD({base_commit[:10]}) 创建。")
 
-    wt_st = os.lstat(wt_canon)
+    wt_di = win_get_path_dev_ino_tuple(wt_canon)
+    if wt_di is None:
+        raise WorktreeError(f"无法读取工作树目录身份(dev:ino)：{wt_canon}")
     return WorktreeSession(
         repo_root=repo_root,
         worktree_path=wt_canon,
         base_commit=base_commit,
         canonical_mount=str(mount_path),
-        worktree_dev_ino=(wt_st.st_dev, wt_st.st_ino),
+        worktree_dev_ino=wt_di,
         has_submodules=bool(info.get("has_submodules")),
         dirty_base_ignored=bool(info.get("is_dirty")),
         warnings=warnings,
@@ -200,18 +215,19 @@ def _verify_worktree_containment(
     canonical_mount: str,
     expected_dev_ino: Optional[tuple[int, int]] = None,
 ) -> tuple[bool, str]:
-    """在导出或清理前严格重验工作树自身及祖先无符号链接、目录 dev/ino 未被替换且仍落于授权挂载根内。"""
-    if wt_path.is_symlink():
-        return False, f"工作树路径已被替换为符号链接：{wt_path}"
+    """在导出或清理前严格重验工作树自身及祖先无符号链接/Junction、目录 dev/ino 未被替换且仍落于授权挂载根内。"""
+    if is_reparse_point_path(wt_path):
+        return False, f"工作树路径已被替换为符号链接或 Junction：{wt_path}"
     try:
         st = os.lstat(str(wt_path))
     except FileNotFoundError:
         return False, "worktree_missing"
     except OSError as exc:
         return False, f"lstat 失败：{exc}"
-    if not os.path.isdir(str(wt_path)) or (st.st_mode & 0o170000) != 0o040000:
+    if not os.path.isdir(str(wt_path)) or (not IS_WINDOWS and (st.st_mode & 0o170000) != 0o040000):
         return False, f"工作树路径不是真实目录：{wt_path}"
-    if expected_dev_ino is not None and (st.st_dev, st.st_ino) != expected_dev_ino:
+    cur_di = win_get_path_dev_ino_tuple(wt_path)
+    if expected_dev_ino is not None and cur_di != expected_dev_ino:
         return False, f"工作树目录身份(dev:ino)已被替换：{wt_path}"
     if canonical_mount:
         mount_path = Path(canonical_path(canonical_mount))
@@ -223,19 +239,24 @@ def _verify_worktree_containment(
     return True, ""
 
 
+def _filemode_cfg() -> str:
+    return "core.filemode=false" if IS_WINDOWS else "core.filemode=true"
+
+
 def _capture_worktree_snapshot_tree(wt: Path, head_or_base: str) -> str:
-    """使用独立临时 GIT_INDEX_FILE + core.filemode=true 捕获工作区完整树对象 SHA。"""
+    """使用独立临时 GIT_INDEX_FILE 捕获工作区完整树对象 SHA。"""
     tmp_dir = Path(tempfile.mkdtemp(prefix="gemini-wt-snap-"))
     tmp_index = tmp_dir / "index"
+    fm = _filemode_cfg()
     try:
         idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
-        r_read = _run_git(wt, ["-c", "core.filemode=true", "read-tree", head_or_base], env=idx_env)
+        r_read = _run_git(wt, ["-c", fm, "read-tree", head_or_base], env=idx_env)
         if r_read.returncode != 0:
             raise WorktreeError(f"read-tree 失败：{r_read.stderr.strip()}")
-        r_add = _run_git(wt, ["-c", "core.filemode=true", "add", "-A"], env=idx_env, timeout=60.0)
+        r_add = _run_git(wt, ["-c", fm, "add", "-A"], env=idx_env, timeout=60.0)
         if r_add.returncode != 0:
             raise WorktreeError(f"临时索引快照 git add -A 失败：{r_add.stderr.strip()}")
-        r_tree = _run_git(wt, ["-c", "core.filemode=true", "write-tree"], env=idx_env)
+        r_tree = _run_git(wt, ["-c", fm, "write-tree"], env=idx_env)
         if r_tree.returncode != 0:
             raise WorktreeError(f"write-tree 失败：{r_tree.stderr.strip()}")
         return r_tree.stdout.strip()
@@ -245,12 +266,13 @@ def _capture_worktree_snapshot_tree(wt: Path, head_or_base: str) -> str:
 
 def _detect_staged_index_divergence(wt: Path, head_or_base: str, snap_tree: str) -> tuple[bool, str]:
     """检测工作树真实暂存区是否存在单补丁无法表达的独有改动或未合并冲突（防止 E8 数据丢失）。"""
+    fm = _filemode_cfg()
     # 1. 未合并冲突条目
     unmerged = _run_git(wt, ["ls-files", "-u", "-z"])
     if unmerged.returncode != 0 or bool(unmerged.stdout):
         return True, "检测到工作树真实索引存在未合并冲突条目"
     # 2. 写出工作树真实索引对应的树对象（绝不修改索引本身）
-    real_idx_res = _run_git(wt, ["-c", "core.filemode=true", "write-tree"])
+    real_idx_res = _run_git(wt, ["-c", fm, "write-tree"])
     if real_idx_res.returncode != 0:
         return True, f"无法读取工作树真实索引树：{real_idx_res.stderr.strip()}"
     real_idx_tree = real_idx_res.stdout.strip()
@@ -258,13 +280,13 @@ def _detect_staged_index_divergence(wt: Path, head_or_base: str, snap_tree: str)
         # 真实暂存区与 HEAD 完全一致，不存在暂存独有改动
         return False, ""
     # 3. 找出真实索引相对 HEAD 改动过的路径集合，检查这些路径在真实索引与当前工作区快照树之间是否存在差异
-    staged_diff = _run_git(wt, ["-c", "core.filemode=true", "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", head_or_base, real_idx_tree])
+    staged_diff = _run_git(wt, ["-c", fm, "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", head_or_base, real_idx_tree])
     if staged_diff.returncode != 0:
         return True, "比对真实暂存区与 HEAD 失败"
     staged_paths = set(_parse_z_paths(staged_diff.stdout or ""))
     if not staged_paths:
         return False, ""
-    idx_vs_wt = _run_git(wt, ["-c", "core.filemode=true", "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", real_idx_tree, snap_tree])
+    idx_vs_wt = _run_git(wt, ["-c", fm, "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", real_idx_tree, snap_tree])
     if idx_vs_wt.returncode != 0:
         return True, "比对真实暂存区与工作区快照失败"
     diverged = staged_paths.intersection(_parse_z_paths(idx_vs_wt.stdout or ""))
@@ -284,8 +306,9 @@ def _inspect_nested_repos_and_submodules(wt: Path) -> tuple[bool, list[str]]:
     warns: list[str] = []
 
     # 1. 通过 ls-files -z --stage 精准提取全部 160000 gitlink（完美支持含空格/特殊字符路径）
+    fm = _filemode_cfg()
     gitlink_rels: set[str] = set()
-    gl_res = _run_git(wt, ["-c", "core.filemode=true", "ls-files", "-z", "--stage"])
+    gl_res = _run_git(wt, ["-c", fm, "ls-files", "-z", "--stage"])
     if gl_res.returncode != 0:
         return True, [f"无法列出工作树暂存索引（保守保留工作树）：{gl_res.stderr.strip()}"]
     for entry in _parse_z_paths(gl_res.stdout or ""):
@@ -319,7 +342,7 @@ def _inspect_nested_repos_and_submodules(wt: Path) -> tuple[bool, list[str]]:
             # 检查该子模块/内嵌仓库内部状态：含修改、未跟踪及 ignored-only 新文件！
             st_sub = _run_git(
                 cur,
-                ["-c", "core.filemode=true", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=traditional", "-z"],
+                ["-c", fm, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=traditional", "-z"],
             )
             ign_sub = _run_git(cur, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])
             if st_sub.returncode != 0 or ign_sub.returncode != 0 or bool(st_sub.stdout) or bool(ign_sub.stdout):
@@ -331,7 +354,7 @@ def _inspect_nested_repos_and_submodules(wt: Path) -> tuple[bool, list[str]]:
 
     # 4. 对尚未被 os.walk 命中的已登记 gitlink 再做 --ignore-submodules=none 兜底
     if gitlink_rels:
-        st_parent = _run_git(wt, ["-c", "core.filemode=true", "status", "--porcelain=v1", "--ignore-submodules=none", "-z"])
+        st_parent = _run_git(wt, ["-c", fm, "status", "--porcelain=v1", "--ignore-submodules=none", "-z"])
         if st_parent.returncode != 0:
             dirty = True
             warns.append("父工作树子模块状态兜底检查失败，保守保留工作树")
@@ -394,14 +417,15 @@ def export_worktree_patch(
 
     # 用独立临时 GIT_INDEX_FILE + 显式 core.filemode=true 快照整个工作区（含新文件、删除、执行位、二进制与新提交）
     snap_tree = ""
+    fm = _filemode_cfg()
     try:
         snap_tree = _capture_worktree_snapshot_tree(wt, head_commit or session.base_commit)
-        r_names = _run_git(wt, ["-c", "core.filemode=true", "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", session.base_commit, snap_tree])
+        r_names = _run_git(wt, ["-c", fm, "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", session.base_commit, snap_tree])
         changed_files = _parse_z_paths(r_names.stdout or "") if r_names.returncode == 0 else []
 
         r_patch = _run_git(
             wt,
-            ["-c", "core.filemode=true", "diff-tree", "-p", "--binary", "--full-index", "--no-commit-id", session.base_commit, snap_tree],
+            ["-c", fm, "diff-tree", "-p", "--binary", "--full-index", "--no-commit-id", session.base_commit, snap_tree],
             text=False,
             timeout=60.0,
         )
@@ -619,10 +643,11 @@ def _verify_patch_applicable(repo_root: str, base_commit: str, patch_bytes: byte
     try:
         patch_file.write_bytes(patch_bytes)
         idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
-        r1 = _run_git(repo_root, ["-c", "core.filemode=true", "read-tree", base_commit], env=idx_env)
+        filemode_val = "false" if IS_WINDOWS else "true"
+        r1 = _run_git(repo_root, ["-c", f"core.filemode={filemode_val}", "read-tree", base_commit], env=idx_env)
         if r1.returncode != 0:
             return False
-        r2 = _run_git(repo_root, ["-c", "core.filemode=true", "apply", "--cached", "--check", str(patch_file)], env=idx_env, timeout=30.0)
+        r2 = _run_git(repo_root, ["-c", f"core.filemode={filemode_val}", "apply", "--cached", "--check", str(patch_file)], env=idx_env, timeout=30.0)
         return r2.returncode == 0
     except Exception:
         return False
@@ -667,6 +692,25 @@ def remove_worktree(
     parent_parts = rel_parts[:-1]
     wt_name = rel_parts[-1]
     staging_name = f".removing-{wt_name}-{uuid.uuid4().hex[:12]}"
+
+    if IS_WINDOWS:
+        ok_rm, rm_err = win_remove_worktree_verified(
+            mount_path,
+            parent_parts,
+            wt_name,
+            staging_name,
+            expected_dev_ino,
+        )
+        if not ok_rm:
+            return False, rm_err
+        prune_res = _run_git(repo_root, ["worktree", "prune"], timeout=30.0)
+        if prune_res.returncode != 0:
+            return False, f"worktree_prune_failed: {(prune_res.stderr or prune_res.stdout).strip()}"
+        post_status, post_detail = query_worktree_registration(repo_root, worktree_path)
+        if post_status != "not_registered":
+            return False, f"worktree_still_registered_after_prune: {post_status} ({post_detail})"
+        return True, ""
+
     nofollow_dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
     try:

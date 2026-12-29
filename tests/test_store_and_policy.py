@@ -28,10 +28,11 @@ class TestStoreAndPolicy(unittest.TestCase):
     def test_sqlite_version_and_private_permissions(self) -> None:
         ok, ver = check_sqlite_version()
         self.assertTrue(ok, f"SQLite version too old: {ver}")
-        mode = os.stat(self.tmp / "state").st_mode & 0o777
-        self.assertEqual(mode, 0o700)
-        db_mode = os.stat(self.tmp / "state" / "state.sqlite3").st_mode & 0o777
-        self.assertEqual(db_mode, 0o600)
+        if os.name == "posix":
+            mode = os.stat(self.tmp / "state").st_mode & 0o777
+            self.assertEqual(mode, 0o700)
+            db_mode = os.stat(self.tmp / "state" / "state.sqlite3").st_mode & 0o777
+            self.assertEqual(db_mode, 0o600)
 
     def test_single_lease_per_slot_and_project_isolation(self) -> None:
         self.store.register_slot(

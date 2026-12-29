@@ -15,9 +15,18 @@ from typing import Any, Optional
 
 from gemini_agent.observers import ObserverSignal
 
-_RE_TREE_COMPLETE_TRUE = re.compile(r"finishGenerateResponse.*isMessageTreeCompleted=true")
-_RE_TREE_COMPLETE_FALSE = re.compile(r"finishGenerateResponse.*treeComplete=false")
-_RE_CLIENT_TOOL = re.compile(r"DesktopToolServiceImpl\.swift.*handleSessionRequest")
+_RE_TREE_COMPLETE_TRUE = re.compile(
+    r"finishGenerateResponse.*isMessageTreeCompleted=true"
+    r"|\[turn_lifecycle\]\s+Received a web turn-lifecycle emit; phase and clientTools:\s*complete\b"
+)
+_RE_TREE_COMPLETE_FALSE = re.compile(
+    r"finishGenerateResponse.*treeComplete=false"
+    r"|\[turn_lifecycle\]\s+Received a web turn-lifecycle emit; phase and clientTools:\s*start\b"
+)
+_RE_CLIENT_TOOL = re.compile(
+    r"DesktopToolServiceImpl\.swift.*handleSessionRequest"
+    r"|\[turn_lifecycle\]\s+Updated active client-tool session set"
+)
 _RE_STREAM_RECONNECT = re.compile(r"openResume|openColdFallback|openResQueReconnect|Network stall watchdog")
 _RE_NETWORK_STALL = re.compile(r"Network stall watchdog")
 _RE_QUOTA_HINT = re.compile(r"Recorded client-observed Remy quota exhaustion|Auto-switched unavailable or over-quota model")
@@ -42,7 +51,12 @@ class DiagnosticLogObserver:
                 (p for p in self.log_dir.glob("diagnostic*.log") if p.is_file()),
                 key=lambda p: (p.stat().st_mtime, p.name),
             )
-            return candidates[-1] if candidates else None
+            if candidates:
+                return candidates[-1]
+            win_log = self.log_dir / "gemini.log"
+            if win_log.is_file():
+                return win_log
+            return None
         except OSError:
             return None
 

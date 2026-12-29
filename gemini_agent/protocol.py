@@ -13,6 +13,14 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from gemini_agent.config import atomic_write_bytes, atomic_write_json, canonical_path, ensure_private_dir
+from gemini_agent.win_compat import IS_WINDOWS, is_reparse_point_path, win_get_path_dev_ino_tuple
+
+if IS_WINDOWS:
+    from gemini_agent.win_compat import (
+        win_atomic_write_in_pinned_dir,
+        win_open_pinned_dir_chain,
+        win_safe_read_regular_file,
+    )
 
 IPC_ROOT_NAME = ".gemini-agent-ipc"
 REQUIRED_QUALITY_SECTIONS = ("结果", "改动", "验证", "没做完", "要我接手")
@@ -117,7 +125,7 @@ def _relative_parts_under(path: Path, stop_at: Path) -> tuple[Path, tuple[str, .
 
 
 def ensure_no_symlink_components(path: Path, *, stop_at: Path) -> None:
-    """检查 stop_at 之下至 path 的每一级路径分量，拒绝任意 '..'、符号链接或越界。"""
+    """检查 stop_at 之下至 path 的每一级路径分量，拒绝任意 '..'、符号链接/Junction 或越界。"""
     stop_real, rel_parts = _relative_parts_under(path, stop_at)
     cur = stop_real
     for part in rel_parts:
@@ -126,8 +134,8 @@ def ensure_no_symlink_components(path: Path, *, stop_at: Path) -> None:
             st = os.lstat(str(cur))
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(st.st_mode):
-            raise UnsafePathError(f"拒绝访问符号链接：{cur}")
+        if stat.S_ISLNK(st.st_mode) or is_reparse_point_path(cur):
+            raise UnsafePathError(f"拒绝访问符号链接或 Junction：{cur}")
 
 
 def _open_dir_chain_with_stats(
@@ -249,7 +257,28 @@ def safe_read_regular_file(
     expected_root_dev_ino: Optional[tuple[int, int]] = None,
     expected_chain_dev_inos: Optional[tuple[tuple[int, int], ...]] = None,
 ) -> bytes:
-    """逐级 dirfd + O_DIRECTORY|O_NOFOLLOW 原子打开 + O_NONBLOCK（防 FIFO 阻塞）+ 硬链接与普通文件校验的安全读取。"""
+    """逐级防软链接/Junction 原子校验 + 普通文件与硬链接数校验的安全读取。"""
+    if IS_WINDOWS:
+        if is_reparse_point_path(root_dir):
+            raise UnsafePathError(f"拒绝使用符号链接或 Junction 作为信任根目录：{root_dir}")
+        stop_real, rel_parts = _relative_parts_under(path, root_dir)
+        if not rel_parts:
+            raise UnsafePathError(f"目标路径不是根目录下的文件：{path}")
+        try:
+            return win_safe_read_regular_file(
+                path,
+                root_dir=stop_real,
+                dir_parts=rel_parts[:-1],
+                file_name=rel_parts[-1],
+                max_bytes=max_bytes,
+                require_single_link=require_single_link,
+                expected_root_dev_ino=expected_root_dev_ino,
+                expected_chain_dev_inos=expected_chain_dev_inos,
+            )
+        except UnsafePathError:
+            raise
+        except Exception as exc:
+            raise UnsafePathError(str(exc)) from exc
     if root_dir.is_symlink():
         raise UnsafePathError(f"拒绝使用符号链接作为信任根目录：{root_dir}")
     stop_real, rel_parts = _relative_parts_under(path, root_dir)
@@ -342,40 +371,59 @@ def prepare_ipc_bundle(
     request_path = attempt_dir / "request.json"
     result_path = attempt_dir / "result.md"
 
-    # 通过逐级 dirfd + O_NOFOLLOW 创建并打开最终目录，绑定每一级目录 dev:ino 并在 dirfd 内原子写文件（彻底消灭 TOCTOU）
-    mst = os.lstat(str(mount_path))
-    mount_dev_ino = (mst.st_dev, mst.st_ino)
-    attempt_dfd, chain_dev_inos = _open_dir_chain_with_stats(
-        mount_path,
-        (IPC_ROOT_NAME, task_id, attempt_id),
-        create_missing=True,
-        expected_root_dev_ino=mount_dev_ino,
-    )
-    try:
-        req_bytes = (
-            json.dumps(
-                {
-                    "protocol_version": 2,
-                    "task_id": task_id,
-                    "attempt_id": attempt_id,
-                    "caller_id": caller_id,
-                    "canonical_mount": str(mount_path),
-                    "canonical_project": str(project_path),
-                    "work_dir": str(work_path),
-                    "isolation_mode": isolation_mode,
-                    "done_marker": expected_done_marker(task_id, attempt_id),
-                    "created_at": time.time(),
-                },
-                ensure_ascii=False,
-                indent=2,
-                allow_nan=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-        _atomic_write_in_dirfd(attempt_dfd, "brief.md", brief_text.encode("utf-8"), mode=0o600)
-        _atomic_write_in_dirfd(attempt_dfd, "request.json", req_bytes, mode=0o600)
-    finally:
-        os.close(attempt_dfd)
+    # 通过逐级防软链接/Junction 校验创建并打开最终目录，绑定每一级目录 dev:ino 并在句柄钉住期内原子写文件
+    req_bytes = (
+        json.dumps(
+            {
+                "protocol_version": 2,
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "caller_id": caller_id,
+                "canonical_mount": str(mount_path),
+                "canonical_project": str(project_path),
+                "work_dir": str(work_path),
+                "isolation_mode": isolation_mode,
+                "done_marker": expected_done_marker(task_id, attempt_id),
+                "created_at": time.time(),
+            },
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    if IS_WINDOWS:
+        mount_di = win_get_path_dev_ino_tuple(mount_path)
+        if mount_di is None:
+            raise UnsafePathError(f"授权挂载根目录不可用或为 Reparse Point：{mount_path}")
+        mount_dev_ino = mount_di
+        try:
+            with win_open_pinned_dir_chain(
+                mount_path,
+                (IPC_ROOT_NAME, task_id, attempt_id),
+                create_missing=True,
+                expected_root_dev_ino=mount_dev_ino,
+            ) as (pinned_attempt_dir, chain_dev_inos):
+                win_atomic_write_in_pinned_dir(pinned_attempt_dir, "brief.md", brief_text.encode("utf-8"), restrict_acl=False)
+                win_atomic_write_in_pinned_dir(pinned_attempt_dir, "request.json", req_bytes, restrict_acl=False)
+        except UnsafePathError:
+            raise
+        except Exception as exc:
+            raise UnsafePathError(str(exc)) from exc
+    else:
+        mst = os.lstat(str(mount_path))
+        mount_dev_ino = (mst.st_dev, mst.st_ino)
+        attempt_dfd, chain_dev_inos = _open_dir_chain_with_stats(
+            mount_path,
+            (IPC_ROOT_NAME, task_id, attempt_id),
+            create_missing=True,
+            expected_root_dev_ino=mount_dev_ino,
+        )
+        try:
+            _atomic_write_in_dirfd(attempt_dfd, "brief.md", brief_text.encode("utf-8"), mode=0o600)
+            _atomic_write_in_dirfd(attempt_dfd, "request.json", req_bytes, mode=0o600)
+        finally:
+            os.close(attempt_dfd)
 
     rel_attempt = os.path.relpath(str(attempt_dir), str(mount_path))
     rel_work = "." if work_path == mount_path else os.path.relpath(str(work_path), str(mount_path))

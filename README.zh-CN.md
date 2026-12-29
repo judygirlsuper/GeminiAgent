@@ -45,6 +45,22 @@ bash scripts/build_native.sh
 ./bin/gemini-agent-ax self-test
 ```
 
+### 2b. Windows 11（24H2+）支持
+Windows 版基于官方 `%LOCALAPPDATA%\Google\Gemini\Gemini.exe`（Electron + `GeminiConnector.exe`），采用系统自带 `.NET Framework 4.8` `csc.exe` 编译的零依赖原生 COM UIA 助手（`native_win/*.cs` → `gemini-agent-uia.exe`），**不碰系统剪贴板、不发全局 `SendInput` 按键、不启用 CDP、不修改 `app.asar`**：
+- **状态与 IPC 安全**：`%LOCALAPPDATA%\gemini-agent\state` 使用当前用户独占 NTFS Protected DACL；守护进程采用 `127.0.0.1` 随机端口 + 256-bit Bearer Token 鉴权与 `LockFileEx` 单实例锁；外置 IPC 与 Worktree 通过 Win32 句柄钉住与 Reparse Point 校验同时拦截符号链接与 NTFS Junction。
+- **只读本地元数据**：`%LOCALAPPDATA%\Gemini\connected_folders.json`（挂载目录与 `byChat` 消歧）、`%LOCALAPPDATA%\Google\Gemini\Config\account_config`（protobuf field 4 活跃账号别名）、`%LOCALAPPDATA%\Google\Gemini\logs\gemini.log`（`[turn_lifecycle]` 回合完成唤醒信号）。
+- **并发与窗口约束**：Windows 默认 `max_concurrent_tasks = 1`（基于 `RootWebArea` URL 锁定当前活跃会话，避免单窗口频繁切会话抖动）。使用时保持 Gemini 主窗口未最小化、未隐藏到托盘（可被其他窗口挡在后台）且左侧栏展开。
+- **Job Object 托管环境提示**：stdio MCP 宿主在会话期内常驻，会自动保持子守护进程存活；若在每次命令退出即清理子进程的 CI/Agent 终端（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）中从命令行单次调用，请使用 `gemini-agent run ...`（单进程同步等待）或先将 `gemini-agent daemon run` 作为持久后台服务运行后再调用异步 `submit`。
+
+```powershell
+# 编译并自检 Windows 原生 UIA 助手
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_native.ps1
+
+# 只读体检与 MCP 接入预览（需 64 位 Python 3.9+）
+python -m gemini_agent.cli doctor --json
+python -m gemini_agent.cli setup-agent --agent antigravity --dry-run --json
+```
+
 ### 3. 配置 macOS 辅助功能权限与目录授权
 1. **在 `Gemini.app` 中授权工作目录**：
    - 打开 `Gemini.app`，将你的项目根目录（推荐授权公共工作父目录如 `~/Projects`，后续子项目可免重复授权）加入已关联文件夹列表；

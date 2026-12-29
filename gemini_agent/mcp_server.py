@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -237,29 +238,46 @@ def build_capabilities_checklist(
     next_steps: list[str] = []
 
     if not swiftc_ok:
-        next_steps.append("Install Xcode Command Line Tools: run `xcode-select --install`.")
+        if sys.platform == "win32":
+            next_steps.append(".NET Framework 4.8 C# compiler (csc.exe) not found at C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe.")
+        else:
+            next_steps.append("Install Xcode Command Line Tools: run `xcode-select --install`.")
 
     if ax_info.get("ok") is False and trusted is None:
-        ax_err_msg = str(ax_info.get("error") or "Native AX helper check failed.")
-        next_steps.append(f"Resolve AX helper error: {ax_err_msg}")
+        ax_err_msg = str(ax_info.get("error") or "Native AX/UIA helper check failed.")
+        next_steps.append(f"Resolve native helper error: {ax_err_msg}")
 
     if trusted is False:
-        target_host = host_app or "Magpie.app"
-        next_steps.append(
-            f"Grant macOS Accessibility permission to {target_host} in System Settings -> Privacy & Security -> Accessibility "
-            f'(quick open: `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`), '
-            f"then restart {target_host} if it still reports untrusted."
-        )
+        target_host = host_app or ("current terminal" if sys.platform == "win32" else "Magpie.app")
+        if sys.platform == "win32":
+            next_steps.append(
+                f"Windows UIA cannot access Gemini.exe from {target_host} (UIPI elevation mismatch). Run both Gemini.exe and {target_host} at the same privilege level."
+            )
+        else:
+            next_steps.append(
+                f"Grant macOS Accessibility permission to {target_host} in System Settings -> Privacy & Security -> Accessibility "
+                f'(quick open: `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`), '
+                f"then restart {target_host} if it still reports untrusted."
+            )
 
     if installed is False:
         gemini_status = "not_installed"
-        next_steps.append("Install macOS Gemini.app at /Applications/Gemini.app.")
+        if sys.platform == "win32":
+            next_steps.append("Install Windows Gemini desktop app at %LOCALAPPDATA%\\Google\\Gemini\\Gemini.exe.")
+        else:
+            next_steps.append("Install macOS Gemini.app at /Applications/Gemini.app.")
     elif running is False:
         gemini_status = "not_running"
-        next_steps.append("Launch /Applications/Gemini.app and keep its main window and left sidebar visible.")
+        if sys.platform == "win32":
+            next_steps.append("Launch Gemini for Windows and keep its main window un-minimized (can stay behind other windows) with the left sidebar expanded.")
+        else:
+            next_steps.append("Launch /Applications/Gemini.app and keep its main window and left sidebar visible.")
     elif has_win is False:
         gemini_status = "no_main_window"
-        next_steps.append("Open a Gemini.app main window (it can remain in the background).")
+        if sys.platform == "win32":
+            next_steps.append("Restore the Gemini main window (not minimized or hidden to tray; it can stay behind other windows).")
+        else:
+            next_steps.append("Open a Gemini.app main window (it can remain in the background).")
     elif installed is True and running is True and has_win is True:
         gemini_status = "ok"
     else:
@@ -1357,6 +1375,41 @@ class AsyncMcpServer:
     async def serve_stdio(self) -> None:
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=MAX_IPC_LINE_BYTES)
+        if sys.platform == "win32":
+            # Windows ProactorEventLoop cannot register anonymous stdin pipes with IOCP
+            # (loop.connect_read_pipe raises OSError [WinError 6]). Pump os.read chunks on a daemon thread.
+            import msvcrt
+
+            try:
+                msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+            except Exception:
+                pass
+            try:
+                msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+            except Exception:
+                pass
+            stdin_fd = sys.stdin.fileno()
+
+            def _win_stdin_pump() -> None:
+                while True:
+                    try:
+                        chunk = os.read(stdin_fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            loop.call_soon_threadsafe(reader.feed_eof)
+                        except RuntimeError:
+                            pass
+                        break
+                    try:
+                        loop.call_soon_threadsafe(reader.feed_data, chunk)
+                    except RuntimeError:
+                        break
+
+            threading.Thread(target=_win_stdin_pump, daemon=True, name="mcp-win-stdin").start()
+            await self.serve_streams(reader, writer=None)
+            return
         protocol = asyncio.StreamReaderProtocol(reader)
         await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
         await self.serve_streams(reader, writer=None)

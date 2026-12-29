@@ -90,11 +90,11 @@ export class GeminiAgentToolError extends Error {
 }
 
 export function checkPlatform(platform = process.platform) {
-  if (platform !== "darwin") {
+  if (platform !== "darwin" && platform !== "win32") {
     return {
       ok: false,
       code: APP_UNAVAILABLE_CODE,
-      error: "GeminiAgent requires macOS and /Applications/Gemini.app.",
+      error: "GeminiAgent requires macOS (/Applications/Gemini.app) or Windows (Gemini.exe).",
     }
   }
   return null
@@ -162,7 +162,7 @@ export async function invokeBridge(tool, args, execCtx, pluginCtx, extra = {}) {
     throw new GeminiAgentToolError(CALLER_IDENTITY_REQUIRED_RESULT)
   }
 
-  const pythonBin = process.env.GEMINI_AGENT_PYTHON || "python3"
+  const pythonBin = process.env.GEMINI_AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3")
   const payloadObj = {
     tool,
     arguments: args && typeof args === "object" && !Array.isArray(args) ? args : {},
