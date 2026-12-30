@@ -1,11 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
 namespace GeminiAgentUia
 {
+    public enum UiaProbeState
+    {
+        Present,
+        Absent,
+        Uncertain
+    }
+
     public static class NativeWin32
     {
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -291,6 +299,99 @@ namespace GeminiAgentUia
             }, IntPtr.Zero);
         }
 
+        // Checked UIA getters: distinguish COM read failure from genuinely empty values (fail-closed)
+        public static bool TryControlType(IUIAutomationElement el, out int ct)
+        {
+            ct = 0;
+            if (el == null) return false;
+            try { ct = el.CurrentControlType; return true; } catch { return false; }
+        }
+
+        public static bool TryName(IUIAutomationElement el, out string name)
+        {
+            name = "";
+            if (el == null) return false;
+            try { name = el.CurrentName ?? ""; return true; } catch { return false; }
+        }
+
+        public static bool TryClassName(IUIAutomationElement el, out string cls)
+        {
+            cls = "";
+            if (el == null) return false;
+            try { cls = el.CurrentClassName ?? ""; return true; } catch { return false; }
+        }
+
+        public static bool TryAutomationId(IUIAutomationElement el, out string aid)
+        {
+            aid = "";
+            if (el == null) return false;
+            try { aid = el.CurrentAutomationId ?? ""; return true; } catch { return false; }
+        }
+
+        public static bool TryAriaRole(IUIAutomationElement el, out string role)
+        {
+            role = "";
+            if (el == null) return false;
+            try { role = el.CurrentAriaRole ?? ""; return true; } catch { return false; }
+        }
+
+        public static bool TryAriaProperties(IUIAutomationElement el, out string aria)
+        {
+            aria = "";
+            if (el == null) return false;
+            try { aria = el.CurrentAriaProperties ?? ""; return true; } catch { return false; }
+        }
+
+        public static bool TryHelpText(IUIAutomationElement el, out string help)
+        {
+            help = "";
+            if (el == null) return false;
+            try { help = el.CurrentHelpText ?? ""; return true; } catch { return false; }
+        }
+
+        public static bool TryIsEnabled(IUIAutomationElement el, out bool enabled)
+        {
+            enabled = false;
+            if (el == null) return false;
+            try { enabled = el.CurrentIsEnabled != 0; return true; } catch { return false; }
+        }
+
+        public static bool TryLegacyDescriptionAndHelp(IUIAutomationElement el, out string legDesc, out string legHelp)
+        {
+            legDesc = "";
+            legHelp = "";
+            if (el == null) return false;
+            try
+            {
+                IUIAutomationLegacyIAccessiblePattern leg = el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) as IUIAutomationLegacyIAccessiblePattern;
+                if (leg == null) return true;
+                legDesc = leg.CurrentDescription ?? "";
+                legHelp = leg.CurrentHelp ?? "";
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryLegacyValue(IUIAutomationElement el, out string val)
+        {
+            val = "";
+            if (el == null) return false;
+            try
+            {
+                IUIAutomationLegacyIAccessiblePattern leg = el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) as IUIAutomationLegacyIAccessiblePattern;
+                if (leg == null) return true;
+                val = leg.CurrentValue ?? "";
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static int SafeControlType(IUIAutomationElement el)
         {
             try { return el.CurrentControlType; } catch { return 0; }
@@ -353,61 +454,185 @@ namespace GeminiAgentUia
             return "";
         }
 
-        public static bool InvokeElement(IUIAutomationElement el)
+        /// <summary>
+        /// Strict single-shot button invocation for side-effecting action buttons (Send, Allow Once, Stop):
+        /// picks AT MOST ONE action pattern (InvokePattern, else LegacyIAccessiblePattern) and NEVER falls through
+        /// to another pattern if the action call throws COMException after firing.
+        /// </summary>
+        public static bool InvokeActionButtonOnce(IUIAutomationElement el, out bool actionAttempted, out string diag)
         {
-            if (el == null) return false;
+            actionAttempted = false;
+            diag = null;
+            if (el == null)
+            {
+                diag = "element_null";
+                return false;
+            }
+            IUIAutomationInvokePattern inv = null;
             try
             {
-                IUIAutomationInvokePattern inv = el.GetCurrentPattern(UIA_InvokePatternId) as IUIAutomationInvokePattern;
-                if (inv != null)
+                inv = el.GetCurrentPattern(UIA_InvokePatternId) as IUIAutomationInvokePattern;
+            }
+            catch (Exception ex)
+            {
+                diag = "get_invoke_pattern_failed: " + ex.Message;
+                return false;
+            }
+            if (inv != null)
+            {
+                actionAttempted = true;
+                try
                 {
                     inv.Invoke();
                     return true;
                 }
+                catch (Exception ex)
+                {
+                    diag = "invoke_threw_after_dispatch: " + ex.Message;
+                    return false;
+                }
             }
-            catch { }
-            // Empirically verified on Gemini.exe (app-1.29.3): Angular Material haspopup=menu/dialog
-            // triggers open reliably via ExpandCollapsePattern.Expand() (NOT Legacy.DoDefaultAction()).
+
+            IUIAutomationLegacyIAccessiblePattern leg = null;
             try
             {
-                IUIAutomationExpandCollapsePattern ec = el.GetCurrentPattern(UIA_ExpandCollapsePatternId) as IUIAutomationExpandCollapsePattern;
-                if (ec != null)
+                leg = el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) as IUIAutomationLegacyIAccessiblePattern;
+            }
+            catch (Exception ex)
+            {
+                diag = "get_legacy_pattern_failed: " + ex.Message;
+                return false;
+            }
+            if (leg != null)
+            {
+                actionAttempted = true;
+                try
+                {
+                    leg.DoDefaultAction();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    diag = "legacy_default_action_threw_after_dispatch: " + ex.Message;
+                    return false;
+                }
+            }
+
+            diag = "no_action_pattern_available";
+            return false;
+        }
+
+        /// <summary>
+        /// Single-pattern UIA invocation for general UI controls (buttons, Angular Material haspopup=menu triggers,
+        /// toggle buttons, hyperlinks). Selects the first supported pattern BEFORE executing and NEVER falls through
+        /// to a second pattern if the chosen action throws.
+        /// </summary>
+        public static bool InvokeSinglePatternStrict(IUIAutomationElement el, out bool actionAttempted, out string diag)
+        {
+            actionAttempted = false;
+            diag = null;
+            if (el == null)
+            {
+                diag = "element_null";
+                return false;
+            }
+
+            IUIAutomationInvokePattern inv = null;
+            try { inv = el.GetCurrentPattern(UIA_InvokePatternId) as IUIAutomationInvokePattern; } catch { }
+            if (inv != null)
+            {
+                actionAttempted = true;
+                try
+                {
+                    inv.Invoke();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    diag = "invoke_failed: " + ex.Message;
+                    return false;
+                }
+            }
+
+            // Empirically verified on Gemini.exe (app-1.29.3): Angular Material haspopup=menu/dialog
+            // triggers open reliably via ExpandCollapsePattern.Expand() (checking state == 1 first).
+            IUIAutomationExpandCollapsePattern ec = null;
+            try { ec = el.GetCurrentPattern(UIA_ExpandCollapsePatternId) as IUIAutomationExpandCollapsePattern; } catch { }
+            if (ec != null)
+            {
+                try
                 {
                     if (ec.CurrentExpandCollapseState == 1)
                     {
                         return true;
                     }
+                }
+                catch (Exception ex)
+                {
+                    diag = "expand_state_read_failed: " + ex.Message;
+                    return false;
+                }
+                actionAttempted = true;
+                try
+                {
                     ec.Expand();
                     return true;
                 }
+                catch (Exception ex)
+                {
+                    diag = "expand_failed: " + ex.Message;
+                    return false;
+                }
             }
-            catch { }
-            try
+
+            IUIAutomationTogglePattern tg = null;
+            try { tg = el.GetCurrentPattern(UIA_TogglePatternId) as IUIAutomationTogglePattern; } catch { }
+            if (tg != null)
             {
-                IUIAutomationTogglePattern tg = el.GetCurrentPattern(UIA_TogglePatternId) as IUIAutomationTogglePattern;
-                if (tg != null)
+                actionAttempted = true;
+                try
                 {
                     tg.Toggle();
                     return true;
                 }
+                catch (Exception ex)
+                {
+                    diag = "toggle_failed: " + ex.Message;
+                    return false;
+                }
             }
-            catch { }
-            try
+
+            IUIAutomationLegacyIAccessiblePattern leg = null;
+            try { leg = el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) as IUIAutomationLegacyIAccessiblePattern; } catch { }
+            if (leg != null)
             {
-                IUIAutomationLegacyIAccessiblePattern leg = el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) as IUIAutomationLegacyIAccessiblePattern;
-                if (leg != null)
+                actionAttempted = true;
+                try
                 {
                     leg.DoDefaultAction();
                     return true;
                 }
+                catch (Exception ex)
+                {
+                    diag = "legacy_action_failed: " + ex.Message;
+                    return false;
+                }
             }
-            catch { }
+
+            diag = "no_supported_pattern";
             return false;
+        }
+
+        public static bool InvokeElement(IUIAutomationElement el)
+        {
+            bool attempted;
+            string diag;
+            return InvokeSinglePatternStrict(el, out attempted, out diag);
         }
 
         public static bool SameElement(IUIAutomation uia, IUIAutomationElement a, IUIAutomationElement b)
         {
-            if (a == null || b == null) return false;
+            if (uia == null || a == null || b == null) return false;
             try
             {
                 return uia.CompareElements(a, b) != 0;
@@ -484,15 +709,128 @@ namespace GeminiAgentUia
             }
         }
 
+        /// <summary>
+        /// Checked subtree scan: returns false if any COM/traversal error occurs, if pred returns null (uncertain read),
+        /// if sibling cap (maxSiblings) is exceeded, or if matches exceed maxResults.
+        /// </summary>
+        public static bool FindAllChecked(
+            IUIAutomationTreeWalker walker,
+            IUIAutomationElement root,
+            int maxDepth,
+            Func<IUIAutomationElement, bool?> pred,
+            List<IUIAutomationElement> outList,
+            int maxResults,
+            int maxSiblings)
+        {
+            if (walker == null || root == null || pred == null || outList == null) return false;
+            bool complete = true;
+            FindAllCheckedRec(walker, root, 0, maxDepth, pred, outList, maxResults, maxSiblings, ref complete);
+            return complete;
+        }
+
+        private static void FindAllCheckedRec(
+            IUIAutomationTreeWalker walker,
+            IUIAutomationElement el,
+            int depth,
+            int maxDepth,
+            Func<IUIAutomationElement, bool?> pred,
+            List<IUIAutomationElement> outList,
+            int maxResults,
+            int maxSiblings,
+            ref bool complete)
+        {
+            if (el == null) return;
+            bool? matched;
+            try
+            {
+                matched = pred(el);
+            }
+            catch
+            {
+                complete = false;
+                return;
+            }
+            if (!matched.HasValue)
+            {
+                complete = false;
+                return;
+            }
+            if (matched.Value)
+            {
+                if (outList.Count >= maxResults)
+                {
+                    complete = false;
+                    return;
+                }
+                outList.Add(el);
+            }
+            if (depth >= maxDepth)
+            {
+                IUIAutomationElement deepChild = null;
+                try
+                {
+                    deepChild = walker.GetFirstChildElement(el);
+                }
+                catch
+                {
+                    complete = false;
+                    return;
+                }
+                if (deepChild != null)
+                {
+                    complete = false;
+                }
+                return;
+            }
+
+            IUIAutomationElement child = null;
+            try
+            {
+                child = walker.GetFirstChildElement(el);
+            }
+            catch
+            {
+                complete = false;
+                return;
+            }
+
+            int count = 0;
+            while (child != null)
+            {
+                count++;
+                if (count > maxSiblings)
+                {
+                    complete = false;
+                    return;
+                }
+                FindAllCheckedRec(walker, child, depth + 1, maxDepth, pred, outList, maxResults, maxSiblings, ref complete);
+                if (!complete) return;
+                try
+                {
+                    child = walker.GetNextSiblingElement(child);
+                }
+                catch
+                {
+                    complete = false;
+                    return;
+                }
+            }
+        }
+
         public static bool WaitUntil(double timeoutSec, int intervalMs, Func<bool> cond)
         {
-            DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
-            while (DateTime.UtcNow < deadline)
+            if (cond == null || timeoutSec <= 0.0) return false;
+            Stopwatch sw = Stopwatch.StartNew();
+            if (cond()) return true;
+            while (true)
             {
+                double remMs = (timeoutSec * 1000.0) - sw.Elapsed.TotalMilliseconds;
+                if (remMs <= 0.0) return false;
+                int sleepMs = (int)Math.Min((double)Math.Max(1, intervalMs), Math.Max(1.0, remMs));
+                Thread.Sleep(sleepMs);
+                if (sw.Elapsed.TotalSeconds >= timeoutSec) return false;
                 if (cond()) return true;
-                Thread.Sleep(intervalMs);
             }
-            return cond();
         }
     }
 }

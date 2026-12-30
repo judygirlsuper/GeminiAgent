@@ -4,16 +4,17 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from gemini_agent.config import GuardrailConfig, canonical_path, ensure_private_dir, format_cli_command
-from gemini_agent.win_compat import IS_WINDOWS
+from gemini_agent.win_compat import IS_WINDOWS, is_reparse_point_path
 
 if IS_WINDOWS:
-    from gemini_agent.win_compat import restrict_win_file_acl
+    from gemini_agent.win_compat import restrict_win_file_acl, verify_win_private_path
 from gemini_agent.models import (
     ExitCode,
     GuardrailDecision,
@@ -167,7 +168,35 @@ class StateStore:
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
+    def _secure_db_files(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if IS_WINDOWS:
+                if is_reparse_point_path(p):
+                    raise PermissionError(f"拒绝访问符号链接或 Reparse Point 数据库文件：{p}")
+                if p.exists():
+                    try:
+                        restrict_win_file_acl(p)
+                        verify_win_private_path(p, is_dir=False)
+                    except FileNotFoundError:
+                        if suffix == "":
+                            raise
+            else:
+                if p.is_symlink():
+                    raise PermissionError(f"拒绝访问符号链接数据库文件：{p}")
+                if p.exists():
+                    try:
+                        st = os.lstat(str(p))
+                        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                            raise PermissionError(f"数据库文件安全属性不合规（nlink={st.st_nlink}）：{p}")
+                        os.chmod(p, 0o600)
+                    except FileNotFoundError:
+                        if suffix == "":
+                            raise
+
     def _init_db(self) -> None:
+        # 打开数据库前先核验并收紧已有数据库及附属 WAL/SHM 文件的所有者、硬链接数与独占权限，绝不吞掉权限异常！
+        self._secure_db_files()
         conn = self._connect()
         try:
             conn.executescript(SCHEMA_SQL)
@@ -177,16 +206,7 @@ class StateStore:
                 conn.execute("ALTER TABLE slots ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(str(self.db_path) + suffix)
-            if p.exists():
-                try:
-                    if IS_WINDOWS:
-                        restrict_win_file_acl(p)
-                    else:
-                        os.chmod(p, 0o600)
-                except OSError:
-                    pass
+        self._secure_db_files()
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -467,7 +487,13 @@ class StateStore:
                     )
                 cur_state = SlotState(existing["state"])
                 cur_active = str(existing["active_task_id"] or "")
-                if cur_state in {SlotState.LEASED, SlotState.QUARANTINED, SlotState.INITIALIZING} or cur_active:
+                cur_res_until = float(existing["reserved_until"] or 0.0)
+                is_active_reserved = cur_state == SlotState.RESERVED and cur_res_until > ts
+                if (
+                    cur_state in {SlotState.LEASED, SlotState.QUARANTINED, SlotState.INITIALIZING, SlotState.UNKNOWN}
+                    or is_active_reserved
+                    or cur_active
+                ):
                     raise ValueError(
                         f"槽位 {conv_id} 当前处于 {cur_state.value}（active_task_id={cur_active or 'none'}），"
                         f"禁止通过普通注册覆盖状态；如需解除隔离请使用 pool-reset-quarantine"

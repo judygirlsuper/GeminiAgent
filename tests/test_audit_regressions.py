@@ -872,21 +872,56 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(body_t["ok"])
             self.assertIn("完整性", body_t["error"])
 
-            # #7: submit await 窗口期间收到显式 notifications/cancelled 必须补发 Daemon cancel！
+            # #7: submit await 窗口期间收到显式 notifications/cancelled：
+            #     (a) 准入前取消绝不发出 submit（0 任务）；(b) 准入后返回途中取消必须通过 client_request_id 立即补发 Daemon cancel！
             cid_c = "sidebar.conversation.c_canwin1111111111"
             sched.store.register_slot(account_alias="user1", conv_id=cid_c, canonical_mount=str(self.mount), canonical_project=str(self.proj))
             fake_ax.send_behavior = "hang_for_cancel"
+
+            client_pre = DaemonClient(cfg)
+            orig_pre_call = client_pre.call
+            pre_entered = asyncio.Event()
+
+            async def _pre_slow_submit(method: str, params: Any = None, **kw: Any) -> dict[str, Any]:
+                if method == "submit":
+                    pre_entered.set()
+                    await asyncio.sleep(0.25)
+                return await orig_pre_call(method, params, **kw)
+
+            client_pre.call = _pre_slow_submit  # type: ignore[method-assign]
+            mcp_pre = AsyncMcpServer(cfg, daemon_client=client_pre, caller_id="mcp_cancel_pre")
+            reader_pre = asyncio.StreamReader(limit=16 * 1024 * 1024)
+            outs_pre: list[dict[str, Any]] = []
+
+            async def _cap_pre(obj: dict[str, Any]) -> None:
+                outs_pre.append(obj)
+
+            mcp_pre._send_json = _cap_pre  # type: ignore[method-assign]
+            reader_pre.feed_data(
+                (json.dumps({"jsonrpc": "2.0", "id": 87, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.proj), "brief_text": "pre cancel window"}}}) + "\n").encode("utf-8")
+            )
+            srv_pre = asyncio.create_task(mcp_pre.serve_streams(reader_pre))
+            await asyncio.wait_for(pre_entered.wait(), timeout=2.0)
+            reader_pre.feed_data((json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 87}}) + "\n").encode("utf-8"))
+            await asyncio.sleep(0.2)
+            reader_pre.feed_eof()
+            await srv_pre
+            self.assertTrue(any(o.get("id") == 87 and o.get("error", {}).get("code") == -32800 for o in outs_pre))
+            self.assertEqual(sched.store.list_tasks(caller_id="mcp_cancel_pre", include_terminal=True), [])
+
             client_c = DaemonClient(cfg)
             orig_c_call = client_c.call
-            submit_entered = asyncio.Event()
+            submit_admitted = asyncio.Event()
 
-            async def _slow_submit(method: str, params: Any = None, **kw: Any) -> dict[str, Any]:
+            async def _slow_submit_return(method: str, params: Any = None, **kw: Any) -> dict[str, Any]:
                 if method == "submit":
-                    submit_entered.set()
+                    res_c = await orig_c_call(method, params, **kw)
+                    submit_admitted.set()
                     await asyncio.sleep(0.25)
+                    return res_c
                 return await orig_c_call(method, params, **kw)
 
-            client_c.call = _slow_submit  # type: ignore[method-assign]
+            client_c.call = _slow_submit_return  # type: ignore[method-assign]
             mcp_c = AsyncMcpServer(cfg, daemon_client=client_c, caller_id="mcp_cancel_win")
             reader = asyncio.StreamReader(limit=16 * 1024 * 1024)
             outs: list[dict[str, Any]] = []
@@ -899,8 +934,8 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
                 (json.dumps({"jsonrpc": "2.0", "id": 88, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.proj), "brief_text": "cancel window"}}}) + "\n").encode("utf-8")
             )
             srv_task = asyncio.create_task(mcp_c.serve_streams(reader))
-            await asyncio.wait_for(submit_entered.wait(), timeout=2.0)
-            # 在 submit 还没返回的瞬间发送显式 notifications/cancelled！
+            await asyncio.wait_for(submit_admitted.wait(), timeout=2.0)
+            # 在 Daemon 已准入但 submit RPC 尚未返回 task_id 的瞬间发送显式 notifications/cancelled！
             reader.feed_data((json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 88}}) + "\n").encode("utf-8"))
             await asyncio.sleep(0.5)
             reader.feed_eof()

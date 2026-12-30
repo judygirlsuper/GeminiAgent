@@ -15,6 +15,7 @@
     "!gemini_agent/__pycache__",
     "!gemini_agent/**/__pycache__",
     "native",
+    "native_win",
     "README.md",
     "LICENSE"
   ],
@@ -27,6 +28,7 @@
     "gemini",
     "subagent",
     "macos",
+    "windows",
     "worktree"
   ],
   "license": "MIT",

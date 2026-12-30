@@ -374,6 +374,102 @@ def build_capabilities_checklist(
     return out
 
 
+class _WinStdinFlowGate:
+    """Windows 标准输入读取线程与 asyncio 消费协程之间的有界字节预算流量控制器（高低水位背压）。"""
+
+    def __init__(self, high_water: int = MAX_IPC_LINE_BYTES * 2, low_water: Optional[int] = None):
+        self.high_water = max(4096, int(high_water))
+        self.low_water = max(2048, int(low_water if low_water is not None else (self.high_water // 2)))
+        self._cond = threading.Condition()
+        self._buffered = 0
+        self._closed = False
+
+    @property
+    def buffered_bytes(self) -> int:
+        with self._cond:
+            return self._buffered
+
+    def acquire_for_chunk(self, size: int) -> bool:
+        if size <= 0:
+            return True
+        with self._cond:
+            while self._buffered >= self.high_water and not self._closed:
+                self._cond.wait(timeout=0.5)
+            if self._closed:
+                return False
+            self._buffered += size
+            return True
+
+    def release(self, size: int) -> None:
+        if size <= 0:
+            return
+        with self._cond:
+            self._buffered = max(0, self._buffered - size)
+            if self._buffered <= self.low_water:
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+async def _read_bounded_jsonrpc_line(
+    reader: asyncio.StreamReader,
+    *,
+    max_bytes: int = MAX_IPC_LINE_BYTES,
+    on_consume: Optional[Callable[[int], None]] = None,
+) -> tuple[Optional[bytes], bool]:
+    """读取单行 JSON-RPC 消息（返回 (raw_bytes | None, was_oversized)）。
+    遇到超过 max_bytes 的超长行时，完整丢弃至下一个 '\\n' 边界并同步释放流量控制字节预算，绝不污染下一条合法消息。
+    """
+    try:
+        raw = await reader.readuntil(b"\n")
+        if on_consume is not None and raw:
+            on_consume(len(raw))
+        if len(raw) > max_bytes + 1:
+            return b"", True
+        return raw, False
+    except asyncio.IncompleteReadError as exc:
+        partial = exc.partial
+        if on_consume is not None and partial:
+            on_consume(len(partial))
+        if not partial:
+            return None, False
+        if len(partial) > max_bytes:
+            return b"", True
+        return partial, False
+    except asyncio.LimitOverrunError as exc:
+        # 完整排空本条超长消息直至 '\n' 或 EOF，每次排空立即归还字节配额防止读取线程死锁
+        while True:
+            buf_view = getattr(reader, "_buffer", None)
+            if buf_view is not None and len(buf_view) > exc.consumed and buf_view[exc.consumed : exc.consumed + 1] == b"\n":
+                drained = await reader.readexactly(exc.consumed + 1)
+                if on_consume is not None and drained:
+                    on_consume(len(drained))
+                return b"", True
+            chunk = await reader.read(max(1, exc.consumed))
+            if on_consume is not None and chunk:
+                on_consume(len(chunk))
+            if not chunk or b"\n" in chunk:
+                # 注意：若 chunk 内部碰巧包含刚到达的 '\n'，不能吞掉 '\n' 之后的下一条消息；
+                # 但 LimitOverrunError 触发时 consumed 范围内已确认无 '\n'，因此 chunk (<= consumed) 不会跨过 '\n'。
+                if b"\n" in chunk:
+                    return b"", True
+            try:
+                tail = await reader.readuntil(b"\n")
+                if on_consume is not None and tail:
+                    on_consume(len(tail))
+                return b"", True
+            except asyncio.IncompleteReadError as e_eof:
+                if on_consume is not None and e_eof.partial:
+                    on_consume(len(e_eof.partial))
+                return b"", True
+            except asyncio.LimitOverrunError as e_more:
+                exc = e_more
+                continue
+
+
 def _is_valid_jsonrpc_id(val: Any) -> bool:
     if val is None or isinstance(val, bool):
         return False
@@ -711,6 +807,7 @@ class AsyncMcpServer:
         req_id: Any = None,
         on_submitted: Optional[Callable[[str], None]] = None,
         plugin_options: Optional[dict[str, bool]] = None,
+        client_request_id: str = "",
     ) -> dict[str, Any]:
         if name == "submit":
             project_dir = _require_str(args, "dir")
@@ -722,6 +819,7 @@ class AsyncMcpServer:
             if isolation not in ("none", "worktree"):
                 raise ValueError("Parameter `isolation` must be 'none' or 'worktree'.")
             slot_prefix = self._new_task_slot_prefix(args) if plugin_options is None else ""
+            eff_creq = str(client_request_id or "").strip() or f"mcp_{uuid.uuid4().hex[:20]}"
             if await self.client.ping(timeout_sec=1.0) is None:
                 preflight_err = await self._preflight_submit_when_daemon_stopped(
                     project_dir=project_dir,
@@ -730,30 +828,49 @@ class AsyncMcpServer:
                 )
                 if preflight_err is not None:
                     return _tool_result(preflight_err, is_error=True)
-            resp = await self.client.call(
-                "submit",
-                {
-                    "project_dir": project_dir,
-                    "brief_text": brief_text,
-                    "caller_id": self.caller_id,
-                    "client_name": self._client_name,
-                    "slot_prefix": slot_prefix,
-                    "timeout_sec": timeout_min * 60.0,
-                    "reserve_sec": reserve_min * 60.0,
-                    "isolation": isolation,
-                    "allow_dirty_base": _optional_bool(args, "allow_dirty_base", False),
-                    "enable_quality_gate": _optional_bool(args, "quality_gate", False),
-                },
-                timeout_sec=120.0 if slot_prefix else 30.0,
-            )
-            if resp.get("ok") and resp.get("task_id") and on_submitted is not None:
-                on_submitted(str(resp["task_id"]))
-            final_resp, is_err = await self._wait_and_enrich_submit_result(
-                resp,
-                wait_seconds=wait_sec,
-                isolation=isolation,
-            )
-            return _tool_result(final_resp, is_error=is_err)
+            tid = ""
+            try:
+                resp = await self.client.call(
+                    "submit",
+                    {
+                        "project_dir": project_dir,
+                        "brief_text": brief_text,
+                        "caller_id": self.caller_id,
+                        "client_name": self._client_name,
+                        "slot_prefix": slot_prefix,
+                        "client_request_id": eff_creq,
+                        "timeout_sec": timeout_min * 60.0,
+                        "reserve_sec": reserve_min * 60.0,
+                        "isolation": isolation,
+                        "allow_dirty_base": _optional_bool(args, "allow_dirty_base", False),
+                        "enable_quality_gate": _optional_bool(args, "quality_gate", False),
+                    },
+                    timeout_sec=120.0 if slot_prefix else 30.0,
+                )
+                if resp.get("ok") and resp.get("task_id"):
+                    tid = str(resp["task_id"])
+                    if on_submitted is not None:
+                        on_submitted(tid)
+                if req_id is not None and req_id in self._explicitly_cancelled:
+                    raise asyncio.CancelledError()
+                final_resp, is_err = await self._wait_and_enrich_submit_result(
+                    resp,
+                    wait_seconds=wait_sec,
+                    isolation=isolation,
+                )
+                return _tool_result(final_resp, is_error=is_err)
+            except asyncio.CancelledError:
+                if req_id is not None and req_id in self._explicitly_cancelled:
+                    try:
+                        await self.client.call(
+                            "cancel",
+                            {"task_id": tid, "client_request_id": eff_creq, "caller_id": self.caller_id},
+                            timeout_sec=5.0,
+                            auto_start=False,
+                        )
+                    except Exception:
+                        pass
+                raise
 
         if name == "submit_followup":
             conv_id = _require_str(args, "conv_id")
@@ -762,6 +879,7 @@ class AsyncMcpServer:
             timeout_min = _optional_number(args, "timeout_minutes", 15.0, lo=0.1, hi=60.0)
             reserve_min = _optional_number(args, "reserve_minutes", 0.0, lo=0.0, hi=60.0)
             wait_sec = _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
+            eff_creq = str(client_request_id or "").strip() or f"mcp_{uuid.uuid4().hex[:20]}"
             if await self.client.ping(timeout_sec=1.0) is None:
                 preflight_err = await self._preflight_submit_when_daemon_stopped(
                     project_dir=project_dir,
@@ -770,26 +888,45 @@ class AsyncMcpServer:
                 )
                 if preflight_err is not None:
                     return _tool_result(preflight_err, is_error=True)
-            resp = await self.client.call(
-                "submit",
-                {
-                    "project_dir": project_dir,
-                    "brief_text": text,
-                    "conv_id": conv_id,
-                    "caller_id": self.caller_id,
-                    "client_name": self._client_name,
-                    "timeout_sec": timeout_min * 60.0,
-                    "reserve_sec": reserve_min * 60.0,
-                },
-            )
-            if resp.get("ok") and resp.get("task_id") and on_submitted is not None:
-                on_submitted(str(resp["task_id"]))
-            final_resp, is_err = await self._wait_and_enrich_submit_result(
-                resp,
-                wait_seconds=wait_sec,
-                isolation="none",
-            )
-            return _tool_result(final_resp, is_error=is_err)
+            tid = ""
+            try:
+                resp = await self.client.call(
+                    "submit",
+                    {
+                        "project_dir": project_dir,
+                        "brief_text": text,
+                        "conv_id": conv_id,
+                        "caller_id": self.caller_id,
+                        "client_name": self._client_name,
+                        "client_request_id": eff_creq,
+                        "timeout_sec": timeout_min * 60.0,
+                        "reserve_sec": reserve_min * 60.0,
+                    },
+                )
+                if resp.get("ok") and resp.get("task_id"):
+                    tid = str(resp["task_id"])
+                    if on_submitted is not None:
+                        on_submitted(tid)
+                if req_id is not None and req_id in self._explicitly_cancelled:
+                    raise asyncio.CancelledError()
+                final_resp, is_err = await self._wait_and_enrich_submit_result(
+                    resp,
+                    wait_seconds=wait_sec,
+                    isolation="none",
+                )
+                return _tool_result(final_resp, is_error=is_err)
+            except asyncio.CancelledError:
+                if req_id is not None and req_id in self._explicitly_cancelled:
+                    try:
+                        await self.client.call(
+                            "cancel",
+                            {"task_id": tid, "client_request_id": eff_creq, "caller_id": self.caller_id},
+                            timeout_sec=5.0,
+                            auto_start=False,
+                        )
+                    except Exception:
+                        pass
+                raise
 
         if name == "get_task":
             task_id = _require_str(args, "task_id")
@@ -1044,8 +1181,9 @@ class AsyncMcpServer:
                 brief_text = _require_str(args, "text")
                 isolation = "none"
             slot_prefix = self._new_task_slot_prefix(args) if name == "dispatch" else ""
+            eff_creq = str(client_request_id or "").strip() or f"mcp_{uuid.uuid4().hex[:20]}"
 
-            # 将 submit 过程 shield 并纳入取消处理窗口，防止在 submit await 期间收到显式 notifications/cancelled 漏取消 Daemon 任务！
+            # 将 submit 过程 shield 并纳入取消处理窗口，预生成 client_request_id 支持飞行中立即预取消！
             submit_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
                 self.client.call(
                     "submit",
@@ -1056,6 +1194,7 @@ class AsyncMcpServer:
                         "caller_id": self.caller_id,
                         "client_name": self._client_name,
                         "slot_prefix": slot_prefix,
+                        "client_request_id": eff_creq,
                         "timeout_sec": timeout_min * 60.0,
                         "isolation": isolation,
                     },
@@ -1071,7 +1210,12 @@ class AsyncMcpServer:
                 # 若刚提交完成就已收到显式取消通知，立即补发 Daemon cancel！
                 if req_id is not None and req_id in self._explicitly_cancelled:
                     try:
-                        await self.client.call("cancel", {"task_id": tid, "caller_id": self.caller_id}, timeout_sec=10.0)
+                        await self.client.call(
+                            "cancel",
+                            {"task_id": tid, "client_request_id": eff_creq, "caller_id": self.caller_id},
+                            timeout_sec=5.0,
+                            auto_start=False,
+                        )
                     except Exception:
                         pass
                     raise asyncio.CancelledError()
@@ -1121,16 +1265,34 @@ class AsyncMcpServer:
             except asyncio.CancelledError:
                 # 仅当本请求被客户端显式 notifications/cancelled 取消（绝不用全局 _eof_reached 否决已显式取消的请求！）
                 if req_id is not None and req_id in self._explicitly_cancelled:
-                    if not tid:
-                        try:
-                            sub_done = await asyncio.wait_for(asyncio.shield(submit_task), timeout=10.0)
+                    if not submit_task.done():
+                        submit_task.cancel()
+                    try:
+                        await self.client.call(
+                            "cancel",
+                            {"task_id": tid, "client_request_id": eff_creq, "caller_id": self.caller_id},
+                            timeout_sec=5.0,
+                            auto_start=False,
+                        )
+                    except Exception:
+                        pass
+                    late_tid = ""
+                    try:
+                        done_set, _ = await asyncio.wait({submit_task}, timeout=0.3)
+                        if done_set and not submit_task.cancelled():
+                            sub_done = submit_task.result()
                             if isinstance(sub_done, dict) and sub_done.get("ok") and sub_done.get("task_id"):
-                                tid = str(sub_done["task_id"])
-                        except Exception:
-                            pass
-                    if tid:
+                                late_tid = str(sub_done["task_id"])
+                    except Exception:
+                        pass
+                    if late_tid and late_tid != tid:
                         try:
-                            await self.client.call("cancel", {"task_id": tid, "caller_id": self.caller_id}, timeout_sec=10.0)
+                            await self.client.call(
+                                "cancel",
+                                {"task_id": late_tid, "client_request_id": eff_creq, "caller_id": self.caller_id},
+                                timeout_sec=5.0,
+                                auto_start=False,
+                            )
                         except Exception:
                             pass
                 raise
@@ -1183,16 +1345,32 @@ class AsyncMcpServer:
                 self._inflight.pop(valid_id, None)
                 self._explicitly_cancelled.discard(valid_id)
 
-    async def serve_streams(self, reader: asyncio.StreamReader, writer: Optional[asyncio.StreamWriter] = None) -> None:
+    async def serve_streams(
+        self,
+        reader: asyncio.StreamReader,
+        writer: Optional[asyncio.StreamWriter] = None,
+        *,
+        on_consume_bytes: Optional[Callable[[int], None]] = None,
+        max_line_bytes: int = MAX_IPC_LINE_BYTES,
+    ) -> None:
         self._writer = writer
         self._eof_reached = False
         while True:
-            try:
-                raw = await reader.readline()
-            except ValueError as exc:
-                await self._send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Message too large: {exc}"}})
+            raw, oversized = await _read_bounded_jsonrpc_line(
+                reader,
+                max_bytes=max_line_bytes,
+                on_consume=on_consume_bytes,
+            )
+            if oversized:
+                await self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Message too large (exceeded {max_line_bytes} bytes)"},
+                    }
+                )
                 continue
-            if not raw:
+            if raw is None or not raw:
                 break
             try:
                 line = raw.decode("utf-8", errors="strict").strip()
@@ -1389,6 +1567,7 @@ class AsyncMcpServer:
             except Exception:
                 pass
             stdin_fd = sys.stdin.fileno()
+            flow_gate = _WinStdinFlowGate(high_water=MAX_IPC_LINE_BYTES * 2, low_water=MAX_IPC_LINE_BYTES)
 
             def _win_stdin_pump() -> None:
                 while True:
@@ -1402,13 +1581,24 @@ class AsyncMcpServer:
                         except RuntimeError:
                             pass
                         break
+                    if not flow_gate.acquire_for_chunk(len(chunk)):
+                        break
                     try:
                         loop.call_soon_threadsafe(reader.feed_data, chunk)
                     except RuntimeError:
+                        flow_gate.close()
                         break
 
             threading.Thread(target=_win_stdin_pump, daemon=True, name="mcp-win-stdin").start()
-            await self.serve_streams(reader, writer=None)
+            try:
+                await self.serve_streams(
+                    reader,
+                    writer=None,
+                    on_consume_bytes=flow_gate.release,
+                    max_line_bytes=MAX_IPC_LINE_BYTES,
+                )
+            finally:
+                flow_gate.close()
             return
         protocol = asyncio.StreamReaderProtocol(reader)
         await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)

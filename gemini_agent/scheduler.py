@@ -4,12 +4,15 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import inspect
+import os
 import re
 import shutil
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+from gemini_agent.win_compat import IS_WINDOWS, is_reparse_point_path, win_get_path_dev_ino_tuple
 
 from gemini_agent.ax_client import AXClient, resolve_working_swiftc
 from gemini_agent.config import AgentConfig, PolicyStore, canonical_path, format_cli_command
@@ -375,6 +378,10 @@ def format_default_slot_name(
     return f"{base[:max_base].rstrip()}{suffix}"
 
 
+class _PreCancelledSubmitError(Exception):
+    """提交请求在准入或初始化阶段命中 client_request_id 预取消标记时触发有序回滚。"""
+
+
 class TaskScheduler:
     """运行在本地托管守护进程内的唯一调度器。
 
@@ -414,6 +421,23 @@ class TaskScheduler:
         self._orphan_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._inflight_submits: set[asyncio.Task[Any]] = set()
         self._last_stop_diag: dict[str, str] = {}
+        self._client_req_to_task: dict[tuple[str, str], str] = {}
+        self._pre_cancelled_client_reqs: dict[tuple[str, str], float] = {}
+
+    def _prune_client_req_tracking(self) -> None:
+        now_m = time.monotonic()
+        if len(self._pre_cancelled_client_reqs) > 256:
+            expired = [k for k, ts in self._pre_cancelled_client_reqs.items() if (now_m - ts) > 600.0]
+            for k in expired:
+                self._pre_cancelled_client_reqs.pop(k, None)
+        if len(self._client_req_to_task) > 1024:
+            for k in list(self._client_req_to_task.keys())[:256]:
+                self._client_req_to_task.pop(k, None)
+
+    def _is_client_req_cancelled(self, caller_id: str, client_request_id: str) -> bool:
+        if not client_request_id:
+            return False
+        return (caller_id, client_request_id) in self._pre_cancelled_client_reqs
 
     def _get_ax_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -475,6 +499,7 @@ class TaskScheduler:
                                     max_bytes=self.config.guardrails.max_result_bytes,
                                     expected_root_dev_ino=chain_di[0],
                                     expected_chain_dev_inos=chain_di,
+                                    require_private=True,
                                 )
                                 partial_text = raw.decode("utf-8", errors="replace")
                             except Exception as exc:
@@ -537,25 +562,90 @@ class TaskScheduler:
                     wt_p = Path(term_rec.worktree_path)
                     if wt_p.exists() or wt_p.is_symlink():
                         continue
+                    # 若进程在暂存改名 .removing-<wt>-* 期间中断，真实剩余目录可能位于同父目录下的暂存名：
+                    # 严格要求已持久化 worktree_dev_ino 身份，过滤非符号链接/非 Reparse Point 目录，按 (dev, ino) 唯一命中才允许认领！
+                    if not wt_p.name.startswith(".removing-") and wt_p.parent.is_dir():
+                        exp_di = _parse_dev_ino_pair(term_rec.metadata.get("worktree_dev_ino"))
+                        staged_matches: list[Path] = []
+                        ambiguous_unverified_staged = False
+                        for cand in wt_p.parent.glob(f".removing-{wt_p.name}-*"):
+                            try:
+                                if cand.is_symlink() or is_reparse_point_path(cand) or not cand.is_dir():
+                                    continue
+                                if exp_di is None:
+                                    ambiguous_unverified_staged = True
+                                    continue
+                                if IS_WINDOWS:
+                                    c_di = win_get_path_dev_ino_tuple(cand)
+                                else:
+                                    cst = os.lstat(str(cand))
+                                    c_di = (int(cst.st_dev), int(cst.st_ino))
+                                if c_di != exp_di:
+                                    continue
+                                staged_matches.append(cand)
+                            except OSError:
+                                continue
+                        if ambiguous_unverified_staged:
+                            continue
+                        if len(staged_matches) == 1:
+                            new_rem = str(staged_matches[0])
+                            m_rem = dict(term_rec.metadata)
+                            if not m_rem.get("worktree_registered_path"):
+                                m_rem["worktree_registered_path"] = term_rec.worktree_path
+                            wt_rem = dict(m_rem.get("worktree_export") or {})
+                            wt_rem["preserved"] = True
+                            wt_rem["remaining_worktree_path"] = new_rem
+                            m_rem["worktree_export"] = wt_rem
+                            try:
+                                self.store.update_task(
+                                    term_rec.task_id,
+                                    worktree_path=new_rem,
+                                    worktree_preserved=True,
+                                    metadata=m_rem,
+                                )
+                            except Exception:
+                                pass
+                            continue
+                        if len(staged_matches) > 1:
+                            continue
+                    orig_reg_path = str(term_rec.metadata.get("worktree_registered_path") or "").strip()
+                    if not orig_reg_path:
+                        if wt_p.name.startswith(".removing-"):
+                            m_orig = re.match(r"^\.removing-(.+)-[0-9a-fA-F]{6,32}$", wt_p.name)
+                            orig_reg_path = str(wt_p.parent / m_orig.group(1)) if m_orig else term_rec.worktree_path
+                        else:
+                            orig_reg_path = term_rec.worktree_path
+                    if orig_reg_path != term_rec.worktree_path:
+                        orig_p = Path(orig_reg_path)
+                        if orig_p.exists() or orig_p.is_symlink():
+                            continue
                     reg_status = "query_failed"
                     try:
                         if term_rec.canonical_project and Path(term_rec.canonical_project).is_dir():
                             r_info = await self._run_io(inspect_git_repo, term_rec.canonical_project)
                             r_root = str(r_info.get("repo_root") or term_rec.canonical_project)
-                            reg_status, _ = await self._run_io(query_worktree_registration, r_root, term_rec.worktree_path)
+                            reg_status, _ = await self._run_io(query_worktree_registration, r_root, orig_reg_path)
+                            if reg_status == "not_registered" and orig_reg_path != term_rec.worktree_path:
+                                reg_status, _ = await self._run_io(query_worktree_registration, r_root, term_rec.worktree_path)
                     except Exception:
                         reg_status = "query_failed"
-                    # 严格三态门禁：仅明确确认 not_registered 才允许对账回写 False！
+                    # 严格三态门禁：仅明确确认原始注册路径（及暂存路径）均 not_registered 才允许对账回写 False！
                     if reg_status != "not_registered":
                         continue
                     m_meta = dict(term_rec.metadata)
                     wt_e = dict(m_meta.get("worktree_export") or {})
                     wt_e["preserved"] = False
                     wt_e["preserve_reason"] = ""
+                    wt_e.pop("remaining_worktree_path", None)
                     wt_e["cleanup_reconciled_on_startup"] = True
                     m_meta["worktree_export"] = wt_e
                     try:
-                        self.store.update_task(term_rec.task_id, worktree_preserved=False, metadata=m_meta)
+                        self.store.update_task(
+                            term_rec.task_id,
+                            worktree_path="",
+                            worktree_preserved=False,
+                            metadata=m_meta,
+                        )
                         self.store.append_event(
                             term_rec.task_id,
                             "worktree_cleanup_reconciled",
@@ -615,6 +705,7 @@ class TaskScheduler:
         caller_id: str,
         client_name: str = "",
         slot_prefix: str = "",
+        client_request_id: str = "",
         timeout_sec: Optional[float] = None,
         reserve_sec: Optional[float] = None,
         isolation: IsolationMode = IsolationMode.NONE,
@@ -634,6 +725,7 @@ class TaskScheduler:
                 caller_id=caller_id,
                 client_name=client_name,
                 slot_prefix=slot_prefix,
+                client_request_id=client_request_id,
                 timeout_sec=timeout_sec,
                 reserve_sec=reserve_sec,
                 isolation=isolation,
@@ -655,6 +747,7 @@ class TaskScheduler:
         caller_id: str,
         client_name: str = "",
         slot_prefix: str = "",
+        client_request_id: str = "",
         timeout_sec: Optional[float] = None,
         reserve_sec: Optional[float] = None,
         isolation: IsolationMode = IsolationMode.NONE,
@@ -668,6 +761,10 @@ class TaskScheduler:
             return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "brief_text must not be empty."}
         if caller_id == "*":
             return {"ok": False, "code": int(ExitCode.CALLER_FORBIDDEN), "error": "Wildcard caller_id='*' is forbidden."}
+        clean_creq = str(client_request_id or "").strip()[:128]
+        self._prune_client_req_tracking()
+        if self._is_client_req_cancelled(caller_id, clean_creq):
+            return {"ok": False, "code": int(ExitCode.CANCELLED), "error": "Submit cancelled before admission."}
         cproj = canonical_path(project_dir)
         if not Path(cproj).is_dir():
             return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Project directory does not exist: {cproj}"}
@@ -722,6 +819,8 @@ class TaskScheduler:
         task_id = _new_id("task")
         attempt_id = _new_id("att")
         proj_policy = await self._run_io(self.policy_store.get_policy, cproj)
+        if self._is_client_req_cancelled(caller_id, clean_creq):
+            return {"ok": False, "code": int(ExitCode.CANCELLED), "error": "Submit cancelled before slot lease."}
 
         preferred_prefix = slot_prefix or resolve_slot_prefix(caller_id=caller_id, client_name=client_name)
         # 3. 单次 SQLite BEGIN IMMEDIATE 原子准入：护栏复核 + 租槽 + 建任务 + 预留冷却时间戳（彻底消除双并发竞态！）
@@ -749,9 +848,13 @@ class TaskScheduler:
                 "ui_model_name": "",
             },
         )
+        if self._is_client_req_cancelled(caller_id, clean_creq):
+            return {"ok": False, "code": int(ExitCode.CANCELLED), "error": "Submit cancelled before admission"}
         slot, record, gd, admit_status = self.store.atomic_admit_task(**admission)
         if slot_prefix and admit_status == "no_slots":
             async with self._get_pool_lock():
+                if self._is_client_req_cancelled(caller_id, clean_creq):
+                    return {"ok": False, "code": int(ExitCode.CANCELLED), "error": "Submit cancelled before slot provisioning"}
                 # Recheck after waiting so simultaneous requests do not provision duplicate slots.
                 slot, record, gd, admit_status = self.store.atomic_admit_task(**admission)
                 if admit_status == "no_slots":
@@ -760,6 +863,8 @@ class TaskScheduler:
                     )
                     if not prepared["ok"]:
                         return prepared
+                    if self._is_client_req_cancelled(caller_id, clean_creq):
+                        return {"ok": False, "code": int(ExitCode.CANCELLED), "error": "Submit cancelled during slot provisioning"}
                     created = prepared["created"][0]
                     if not slot_matches_prefix(created["display_name"], slot_prefix):
                         return {
@@ -808,6 +913,7 @@ class TaskScheduler:
         # 无论遭遇普通异常还是协程 CancelledError，一律等待已启动的后台 I/O 结算，
         # 先带重试持久化终态与释放槽位（保全 worktree），DB 提交成功后再清理临时 worktree 并回写！
         wt_session: Optional[WorktreeSession] = None
+        orig_wt_reg_path = ""
         wt_future: Optional[asyncio.Future[Any]] = None
         ipc_future: Optional[asyncio.Future[Any]] = None
         bundle = None
@@ -836,7 +942,12 @@ class TaskScheduler:
                     return False, None
             return False, None
 
+        if clean_creq:
+            self._client_req_to_task[(caller_id, clean_creq)] = task_id
+
         try:
+            if self._is_client_req_cancelled(caller_id, clean_creq):
+                raise _PreCancelledSubmitError("Submit cancelled immediately after admission")
             if isolation == IsolationMode.WORKTREE:
                 wt_future = asyncio.ensure_future(
                     self._run_io(
@@ -848,7 +959,10 @@ class TaskScheduler:
                     )
                 )
                 wt_session = await asyncio.shield(wt_future)
+                orig_wt_reg_path = wt_session.worktree_path
                 work_dir = wt_session.worktree_path
+                if self._is_client_req_cancelled(caller_id, clean_creq):
+                    raise _PreCancelledSubmitError("Submit cancelled during worktree initialization")
 
             init_phase = "ipc_and_register"
             ipc_future = asyncio.ensure_future(
@@ -865,6 +979,8 @@ class TaskScheduler:
                 )
             )
             bundle = await asyncio.shield(ipc_future)
+            if self._is_client_req_cancelled(caller_id, clean_creq):
+                raise _PreCancelledSubmitError("Submit cancelled during IPC bundle initialization")
 
             record.worktree_path = wt_session.worktree_path if wt_session else ""
             record.base_commit = wt_session.base_commit if wt_session else ""
@@ -875,6 +991,7 @@ class TaskScheduler:
                     "slot_name": slot.display_name,
                     "worktree_warnings": (wt_session.warnings if wt_session else []),
                     "worktree_dev_ino": (list(wt_session.worktree_dev_ino) if (wt_session and wt_session.worktree_dev_ino) else None),
+                    "worktree_registered_path": (orig_wt_reg_path if wt_session else ""),
                     "ipc_chain_dev_inos": [[d, i] for d, i in bundle.chain_dev_inos],
                     "ipc_inside_repo_warning": (
                         "授权根目录与业务仓库相同，外置 IPC 目录落在仓库内" if bundle.ipc_inside_repo else ""
@@ -913,15 +1030,18 @@ class TaskScheduler:
             )
             self._running_coros[task_id] = coro
         except BaseException as exc:
-            is_cancelled = isinstance(exc, asyncio.CancelledError)
+            is_cancelled = isinstance(exc, (asyncio.CancelledError, _PreCancelledSubmitError))
             # 先等待已发往线程池的后台创建操作结算，防止遗留未回收的 worktree 或并发写入
             wt_still_pending = False
             if wt_session is None and wt_future is not None:
                 ok_wt_res, val_wt = await _settle_bg_future(wt_future)
                 if ok_wt_res and isinstance(val_wt, WorktreeSession):
                     wt_session = val_wt
+                    orig_wt_reg_path = val_wt.worktree_path
                 elif not wt_future.done():
                     wt_still_pending = True
+            elif wt_session is not None and not orig_wt_reg_path:
+                orig_wt_reg_path = wt_session.worktree_path
             if ipc_future is not None and not ipc_future.done():
                 await _settle_bg_future(ipc_future)
 
@@ -947,7 +1067,13 @@ class TaskScheduler:
                 ev_type = "task_init_rollback"
 
             wt_preserved = bool(wt_session is not None)
-            # 1) 先带重试持久化回滚终态与释放租约（此时 worktree 完整保留在磁盘，绝不先删后落库！）
+            rb_init_meta = dict(record.metadata)
+            if wt_session is not None:
+                rb_init_meta["worktree_dev_ino"] = (
+                    list(wt_session.worktree_dev_ino) if wt_session.worktree_dev_ino else None
+                )
+                rb_init_meta["worktree_registered_path"] = orig_wt_reg_path or wt_session.worktree_path
+            # 1) 先带重试持久化回滚终态与释放租约（此时 worktree 完整保留在磁盘，同步落盘 worktree_dev_ino 与原始 Git 注册路径！）
             db_rolled_back = False
             for rb_attempt in range(3):
                 try:
@@ -964,6 +1090,7 @@ class TaskScheduler:
                             "worktree_path": (wt_session.worktree_path if wt_session else ""),
                             "base_commit": (wt_session.base_commit if wt_session else ""),
                             "worktree_preserved": wt_preserved,
+                            "metadata": rb_init_meta,
                         },
                         increment_turns=False,
                         max_turns=self.config.guardrails.slot_max_turns,
@@ -982,14 +1109,76 @@ class TaskScheduler:
             if db_rolled_back and wt_session is not None:
                 cleanup_fut = asyncio.ensure_future(self._run_io(export_worktree_patch, wt_session, auto_cleanup=True))
                 ok_cl, wt_exp = await _settle_bg_future(cleanup_fut)
-                if ok_cl and isinstance(wt_exp, WorktreeExportResult) and not wt_exp.preserved:
-                    for upd_attempt in range(3):
+                if ok_cl and isinstance(wt_exp, WorktreeExportResult):
+                    if not wt_exp.preserved:
+                        for upd_attempt in range(3):
+                            try:
+                                self.store.update_task(task_id, worktree_path="", worktree_preserved=False)
+                                break
+                            except Exception:
+                                if upd_attempt < 2:
+                                    time.sleep(0.05 * (upd_attempt + 1))
+                    else:
+                        # 若暂存改名 .removing-* 后发生部分删除，必须持久化真实剩余目录路径！
+                        for upd_attempt in range(3):
+                            try:
+                                cur_rb = self.store.get_task(task_id, allow_all_callers=True)
+                                rb_meta = dict(cur_rb.metadata) if cur_rb else dict(rb_init_meta)
+                                rb_meta["worktree_dev_ino"] = (
+                                    list(wt_session.worktree_dev_ino) if wt_session.worktree_dev_ino else None
+                                )
+                                rb_meta["worktree_registered_path"] = orig_wt_reg_path or wt_session.worktree_path
+                                rb_meta["worktree_export"] = wt_exp.to_metadata()
+                                self.store.update_task(
+                                    task_id,
+                                    worktree_path=wt_session.worktree_path,
+                                    worktree_preserved=True,
+                                    metadata=rb_meta,
+                                )
+                                break
+                            except Exception:
+                                if upd_attempt < 2:
+                                    time.sleep(0.05 * (upd_attempt + 1))
+                elif not cleanup_fut.done():
+                    async def _track_timed_out_cleanup(
+                        fut_cl: asyncio.Future[Any],
+                        tid_cl: str,
+                        sess_cl: WorktreeSession,
+                        reg_path_cl: str,
+                    ) -> None:
                         try:
-                            self.store.update_task(task_id, worktree_path="", worktree_preserved=False)
-                            break
-                        except Exception:
-                            if upd_attempt < 2:
-                                time.sleep(0.05 * (upd_attempt + 1))
+                            res_cl = await fut_cl
+                        except BaseException:
+                            return
+                        if not isinstance(res_cl, WorktreeExportResult):
+                            return
+                        for _ in range(3):
+                            try:
+                                if not res_cl.preserved:
+                                    self.store.update_task(tid_cl, worktree_path="", worktree_preserved=False)
+                                else:
+                                    cur_cl = self.store.get_task(tid_cl, allow_all_callers=True)
+                                    cl_meta = dict(cur_cl.metadata) if cur_cl else {}
+                                    cl_meta["worktree_dev_ino"] = (
+                                        list(sess_cl.worktree_dev_ino) if sess_cl.worktree_dev_ino else None
+                                    )
+                                    cl_meta["worktree_registered_path"] = reg_path_cl or sess_cl.worktree_path
+                                    cl_meta["worktree_export"] = res_cl.to_metadata()
+                                    self.store.update_task(
+                                        tid_cl,
+                                        worktree_path=sess_cl.worktree_path,
+                                        worktree_preserved=True,
+                                        metadata=cl_meta,
+                                    )
+                                break
+                            except Exception:
+                                await asyncio.sleep(0.05)
+
+                    cl_tracker = asyncio.create_task(
+                        _track_timed_out_cleanup(cleanup_fut, task_id, wt_session, orig_wt_reg_path)
+                    )
+                    self._orphan_cleanup_tasks.add(cl_tracker)
+                    cl_tracker.add_done_callback(self._orphan_cleanup_tasks.discard)
             elif db_rolled_back and wt_still_pending and wt_future is not None:
                 async def _deferred_cleanup_late_wt(fut_late: asyncio.Future[Any], tid_late: str) -> None:
                     try:
@@ -998,6 +1187,7 @@ class TaskScheduler:
                         return
                     if not isinstance(late_sess, WorktreeSession):
                         return
+                    late_orig_reg = late_sess.worktree_path
                     # 先将迟到的工作树路径与身份补记入库；若入库失败，严格保留工作树目录绝不自动删除！
                     path_persisted = False
                     for _ in range(3):
@@ -1006,7 +1196,10 @@ class TaskScheduler:
                             if cur_rec is None:
                                 break
                             m_meta = dict(cur_rec.metadata)
-                            m_meta["worktree_dev_ino"] = list(late_sess.worktree_dev_ino or ())
+                            m_meta["worktree_dev_ino"] = (
+                                list(late_sess.worktree_dev_ino) if late_sess.worktree_dev_ino else None
+                            )
+                            m_meta["worktree_registered_path"] = late_orig_reg
                             self.store.update_task(
                                 tid_late,
                                 worktree_path=late_sess.worktree_path,
@@ -1026,6 +1219,25 @@ class TaskScheduler:
                             for _ in range(3):
                                 try:
                                     self.store.update_task(tid_late, worktree_path="", worktree_preserved=False)
+                                    break
+                                except Exception:
+                                    await asyncio.sleep(0.05)
+                        else:
+                            for _ in range(3):
+                                try:
+                                    cur_rec2 = self.store.get_task(tid_late, allow_all_callers=True)
+                                    m_meta2 = dict(cur_rec2.metadata) if cur_rec2 else {}
+                                    m_meta2["worktree_dev_ino"] = (
+                                        list(late_sess.worktree_dev_ino) if late_sess.worktree_dev_ino else None
+                                    )
+                                    m_meta2["worktree_registered_path"] = late_orig_reg
+                                    m_meta2["worktree_export"] = late_exp.to_metadata()
+                                    self.store.update_task(
+                                        tid_late,
+                                        worktree_path=late_sess.worktree_path,
+                                        worktree_preserved=True,
+                                        metadata=m_meta2,
+                                    )
                                     break
                                 except Exception:
                                     await asyncio.sleep(0.05)
@@ -1186,6 +1398,11 @@ class TaskScheduler:
                                     "modal_diagnostic": data_dm.get("modal_diagnostic"),
                                 },
                             )
+                    # dismiss_modal 最多耗时 8s，实际调用 ax.send 前必须再次复核取消状态与租约代次！
+                    if cancel_ev.is_set():
+                        return True, 0, {"cancelled_before_send": True}
+                    if not self.store.verify_lease(acct, cid, tid, epoch):
+                        return True, int(ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED), {"lease_lost_before_send": True}
                     rem3 = deadline_mono - time.monotonic()
                     if rem3 < 1.0:
                         return True, int(ExitCode.TIMEOUT), {"timeout_before_send": True}
@@ -1280,6 +1497,7 @@ class TaskScheduler:
                     ExitCode.SLOT_UNHEALTHY_OR_QUARANTINED,
                     ExitCode.ACCOUNT_AMBIGUOUS,
                     ExitCode.CONVERSATION_LOST,
+                    ExitCode.WAITING_APPROVAL,
                 ):
                     quarantine_reason = f"pre_send_{final_code.name.lower()}"
                 self.store.record_guardrail_outcome(
@@ -1619,6 +1837,7 @@ class TaskScheduler:
                             max_bytes=self.config.guardrails.max_result_bytes,
                             expected_root_dev_ino=bundle.mount_dev_ino,
                             expected_chain_dev_inos=chain_di,
+                            require_private=True,
                         )
                         result_text = raw_res.decode("utf-8", errors="replace")
                     except Exception:
@@ -1814,6 +2033,7 @@ class TaskScheduler:
                 ):
                     rm_ok = False
                     rm_err = ""
+                    orig_wt_path = wt_sess.worktree_path
                     for attempt_rm in range(2):
                         try:
                             rm_ok, rm_err = await self._run_io(
@@ -1825,7 +2045,13 @@ class TaskScheduler:
                             rm_ok, rm_err = False, f"cleanup_exception: {exc}"
                         if rm_ok:
                             break
-                        if attempt_rm == 0 and "path_unsafe" not in rm_err and "modified" not in rm_err and "registration_unsafe" not in rm_err:
+                        if (
+                            attempt_rm == 0
+                            and wt_sess.worktree_path == orig_wt_path
+                            and "path_unsafe" not in rm_err
+                            and "modified" not in rm_err
+                            and "registration_unsafe" not in rm_err
+                        ):
                             await asyncio.sleep(0.1)
                             continue
                         break
@@ -1834,6 +2060,7 @@ class TaskScheduler:
                         wt_preserved = False
                         wt_meta["preserved"] = False
                         wt_meta["preserve_reason"] = ""
+                        wt_meta.pop("remaining_worktree_path", None)
                         merged_meta["worktree_export"] = wt_meta
                         for upd_attempt in range(3):
                             try:
@@ -1842,7 +2069,7 @@ class TaskScheduler:
                                     tid,
                                     "worktree_cleaned",
                                     "scheduler",
-                                    {"worktree_path": wt_sess.worktree_path},
+                                    {"worktree_path": orig_wt_path},
                                 )
                                 break
                             except Exception:
@@ -1852,14 +2079,20 @@ class TaskScheduler:
                         wt_preserved = True
                         wt_meta["preserved"] = True
                         wt_meta["preserve_reason"] = f"cleanup_blocked_or_failed: {rm_err}"
+                        wt_meta["remaining_worktree_path"] = wt_sess.worktree_path
                         merged_meta["worktree_export"] = wt_meta
                         try:
-                            self.store.update_task(tid, worktree_preserved=True, metadata=merged_meta)
+                            self.store.update_task(
+                                tid,
+                                worktree_path=wt_sess.worktree_path,
+                                worktree_preserved=True,
+                                metadata=merged_meta,
+                            )
                             self.store.append_event(
                                 tid,
                                 "worktree_cleanup_deferred",
                                 "scheduler",
-                                {"reason": rm_err},
+                                {"reason": rm_err, "remaining_worktree_path": wt_sess.worktree_path},
                             )
                         except Exception:
                             pass
@@ -1935,6 +2168,13 @@ class TaskScheduler:
                 return False, "post_delivery_account_mismatch"
             if data_st.get("conv_selected") is not True:
                 return False, "post_delivery_conv_not_selected"
+            if data_st.get("error"):
+                now_m = time.monotonic()
+                if now_m < grace_deadline and not (cancel_ev and cancel_ev.is_set()):
+                    cancelled = await _sleep_or_cancel(min(step_sec, max(0.05, grace_deadline - now_m)))
+                    if not cancelled:
+                        continue
+                return False, f"post_delivery_status_error:{data_st.get('error')}"
 
             raw_badge = data_st.get("badge")
             badge = str(raw_badge) if raw_badge is not None else ""
@@ -2122,9 +2362,32 @@ class TaskScheduler:
                     return self.store.get_task(task_id, caller_id=caller_id)
             await asyncio.sleep(sleep_s)
 
-    async def cancel_task(self, task_id: str, *, caller_id: str) -> dict[str, Any]:
+    async def cancel_task(
+        self,
+        task_id: str,
+        *,
+        caller_id: str,
+        client_request_id: str = "",
+    ) -> dict[str, Any]:
         if caller_id == "*":
             return {"ok": False, "code": int(ExitCode.CALLER_FORBIDDEN), "error": "Wildcard caller_id='*' is forbidden."}
+        clean_tid = str(task_id or "").strip()
+        clean_creq = str(client_request_id or "").strip()[:128]
+        if clean_creq:
+            self._prune_client_req_tracking()
+            self._pre_cancelled_client_reqs[(caller_id, clean_creq)] = time.monotonic()
+            if not clean_tid:
+                clean_tid = self._client_req_to_task.get((caller_id, clean_creq), "")
+            if not clean_tid:
+                return {
+                    "ok": True,
+                    "code": 0,
+                    "pre_cancelled": True,
+                    "client_request_id": clean_creq,
+                    "state": TaskState.CANCELLED.value,
+                    "message": "Pre-registered cancellation for in-flight submit request.",
+                }
+        task_id = clean_tid
         rec = self.store.get_task(task_id, allow_all_callers=True)
         if rec is None:
             return {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Task not found: {task_id}"}
@@ -2402,6 +2665,9 @@ class TaskScheduler:
                     existing = self.store.get_slot(acct, qcid)
                     if existing is not None and existing.canonical_project != cproj:
                         skipped_cross_project.append(qcid)
+                    elif IS_WINDOWS:
+                        # Windows 仅凭侧边栏单候选（未经正文 initToken 验证）不得自动写入 slots 表，保留为待人工排查的歧义候选
+                        skipped_ambiguous.append(qcid)
                     else:
                         try:
                             self.store.register_slot(

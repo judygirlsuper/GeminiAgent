@@ -68,9 +68,10 @@ class WorktreeExportResult:
     warnings: list[str] = field(default_factory=list)
     snapshot_tree: str = ""
     can_cleanup_after_persist: bool = False
+    remaining_worktree_path: str = ""
 
     def to_metadata(self) -> dict[str, Any]:
-        return {
+        meta: dict[str, Any] = {
             "ok": self.ok,
             "base_commit": self.base_commit,
             "head_commit": self.head_commit,
@@ -85,6 +86,9 @@ class WorktreeExportResult:
             "warnings": self.warnings,
             "isolation_boundary_note": "Worktree 仅隔离工作区并发写冲突，不替代父目录级文件访问边界。",
         }
+        if self.remaining_worktree_path:
+            meta["remaining_worktree_path"] = self.remaining_worktree_path
+        return meta
 
 
 def _run_git(
@@ -501,6 +505,7 @@ def export_worktree_patch(
         warnings=warnings,
         snapshot_tree=snap_tree,
         can_cleanup_after_persist=can_cleanup,
+        remaining_worktree_path=(session.worktree_path if preserved else ""),
     )
 
 
@@ -625,12 +630,17 @@ def cleanup_worktree_verified(
     ok_final_path, final_path_err = _verify_worktree_containment(wt, session.canonical_mount, session.worktree_dev_ino)
     if not ok_final_path:
         return False, f"path_unsafe_immediately_before_remove: {final_path_err}"
-    return remove_worktree(
+    out_rem: list[str] = []
+    ok_rm, rm_err = remove_worktree(
         session.repo_root,
         session.worktree_path,
         canonical_mount=session.canonical_mount,
         expected_dev_ino=session.worktree_dev_ino,
+        out_remaining_path=out_rem,
     )
+    if not ok_rm and out_rem and out_rem[0]:
+        session.worktree_path = out_rem[0]
+    return ok_rm, rm_err
 
 
 def _verify_patch_applicable(repo_root: str, base_commit: str, patch_bytes: bytes) -> bool:
@@ -661,6 +671,7 @@ def remove_worktree(
     *,
     canonical_mount: str,
     expected_dev_ino: tuple[int, int],
+    out_remaining_path: Optional[list[str]] = None,
 ) -> tuple[bool, str]:
     """强身份绑定删除工作树：
     1. 强制要求调用方提供 canonical_mount 与 expected_dev_ino；
@@ -694,7 +705,7 @@ def remove_worktree(
     staging_name = f".removing-{wt_name}-{uuid.uuid4().hex[:12]}"
 
     if IS_WINDOWS:
-        ok_rm, rm_err = win_remove_worktree_verified(
+        ok_rm, rm_err, rem_path = win_remove_worktree_verified(
             mount_path,
             parent_parts,
             wt_name,
@@ -702,6 +713,11 @@ def remove_worktree(
             expected_dev_ino,
         )
         if not ok_rm:
+            actual_rem = rem_path or str(wt_canon)
+            if out_remaining_path is not None:
+                out_remaining_path.append(actual_rem)
+            if os.path.normcase(actual_rem) != os.path.normcase(str(wt_canon)):
+                rm_err = f"{rm_err} (remaining_path={actual_rem})"
             return False, rm_err
         prune_res = _run_git(repo_root, ["worktree", "prune"], timeout=30.0)
         if prune_res.returncode != 0:
@@ -735,34 +751,46 @@ def remove_worktree(
         except OSError as exc:
             return False, f"path_unsafe_in_remove: atomic_stage_rename_failed({exc})"
 
+        staged_abs = str(wt_canon.parent / staging_name)
+
+        def _posix_rem_err(msg: str, *, rolled_back: bool = False) -> tuple[bool, str]:
+            actual_rem = str(wt_canon) if rolled_back else staged_abs
+            if out_remaining_path is not None:
+                out_remaining_path.append(actual_rem)
+            if actual_rem != str(wt_canon):
+                msg = f"{msg} (remaining_path={actual_rem})"
+            return False, msg
+
         # 原子改名后再次对暂存名执行 O_NOFOLLOW + fstat 核验，并直接持有 st_fd / parent_fd 完成全链路 dirfd 销毁！
         try:
             st_fd = os.open(staging_name, nofollow_dir_flags, dir_fd=parent_fd)
         except OSError as exc:
-            return False, f"path_unsafe_in_remove: open_staged_failed({exc})"
+            return _posix_rem_err(f"path_unsafe_in_remove: open_staged_failed({exc})")
         try:
             sst = os.fstat(st_fd)
             if (sst.st_dev, sst.st_ino) != expected_dev_ino:
                 # 严禁删除非预期对象：若原位空闲则尽力移回，否则原样保留并报错
+                rolled_back = False
                 try:
                     os.lstat(wt_name, dir_fd=parent_fd)
                 except FileNotFoundError:
                     try:
                         os.rename(staging_name, wt_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                        rolled_back = True
                     except OSError:
                         pass
-                return False, "path_unsafe_in_remove: dev_ino_swapped_during_rename"
+                return _posix_rem_err("path_unsafe_in_remove: dev_ino_swapped_during_rename", rolled_back=rolled_back)
             # 在保持 st_fd 打开的状态下直接基于已验证目录描述符递归清空内容，绝不按绝对路径递归删除！
             _rmtree_verified_dirfd(st_fd)
         except Exception as exc:
-            return False, f"remove_staged_worktree_failed: {exc}"
+            return _posix_rem_err(f"remove_staged_worktree_failed: {exc}")
         finally:
             os.close(st_fd)
 
         try:
             os.rmdir(staging_name, dir_fd=parent_fd)
         except OSError as exc:
-            return False, f"remove_staged_worktree_dir_failed: {exc}"
+            return _posix_rem_err(f"remove_staged_worktree_dir_failed: {exc}")
     finally:
         os.close(parent_fd)
 

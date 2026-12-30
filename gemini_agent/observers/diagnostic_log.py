@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from gemini_agent.observers import ObserverSignal
+from gemini_agent.win_compat import is_reparse_point_path
 
 _RE_TREE_COMPLETE_TRUE = re.compile(
     r"finishGenerateResponse.*isMessageTreeCompleted=true"
@@ -39,24 +41,34 @@ class DiagnosticLogObserver:
     def __init__(self, log_dir: Path):
         self.log_dir = log_dir
         self._current_path: Optional[Path] = None
-        self._current_inode: int = -1
+        self._current_inode: tuple[int, int] = (-1, -1)
         self._offset: int = 0
         self._partial: str = ""
 
     def _find_latest_log(self) -> Optional[Path]:
         try:
-            if not self.log_dir.is_dir():
+            if not self.log_dir.is_dir() or is_reparse_point_path(self.log_dir):
                 return None
-            candidates = sorted(
-                (p for p in self.log_dir.glob("diagnostic*.log") if p.is_file()),
-                key=lambda p: (p.stat().st_mtime, p.name),
-            )
-            if candidates:
-                return candidates[-1]
+            raw_candidates: list[Path] = list(self.log_dir.glob("diagnostic*.log"))
             win_log = self.log_dir / "gemini.log"
-            if win_log.is_file():
-                return win_log
-            return None
+            raw_candidates.append(win_log)
+
+            scored: list[tuple[int, int, str, Path]] = []
+            is_win = sys.platform == "win32"
+            for p in raw_candidates:
+                if is_reparse_point_path(p) or not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                is_win_name = p.name.lower() == "gemini.log"
+                plat_pref = (1 if is_win_name else 0) if is_win else (0 if is_win_name else 1)
+                scored.append((int(st.st_mtime_ns), plat_pref, p.name, p))
+            if not scored:
+                return None
+            scored.sort(key=lambda item: (item[0], item[1], item[2]))
+            return scored[-1][3]
         except OSError:
             return None
 
@@ -68,7 +80,7 @@ class DiagnosticLogObserver:
         try:
             st = latest.stat()
             self._current_path = latest
-            self._current_inode = st.st_ino
+            self._current_inode = (int(st.st_dev), int(st.st_ino))
             self._offset = st.st_size
             self._partial = ""
             return {"available": True, "file": latest.name, "size_bytes": st.st_size}
@@ -85,8 +97,14 @@ class DiagnosticLogObserver:
         except OSError as exc:
             return ObserverSignal(source="diagnostic_log", degraded=True, degrade_reason=str(exc))
 
+        cur_id = (int(st.st_dev), int(st.st_ino))
         rotated = False
-        if self._current_path is None or st.st_ino != self._current_inode or st.st_size < self._offset:
+        if (
+            self._current_path is None
+            or self._current_path != latest
+            or cur_id != self._current_inode
+            or st.st_size < self._offset
+        ):
             # 文件切换、轮转或被截断：从新文件头开始读取（首次未 prime 时只读尾部避免扫历史）
             if self._current_path is None:
                 self._offset = max(0, st.st_size - min(65536, st.st_size))
@@ -94,7 +112,7 @@ class DiagnosticLogObserver:
                 self._offset = 0
                 rotated = True
             self._current_path = latest
-            self._current_inode = st.st_ino
+            self._current_inode = cur_id
             self._partial = ""
 
         if st.st_size == self._offset:

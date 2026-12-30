@@ -6,17 +6,18 @@ namespace GeminiAgentUia
 {
     /// <summary>
     /// Centralized selector & copy table for Windows Gemini desktop app (Electron app-1.29.3).
-    /// All string/class/ARIA checks match empirically captured UIA trees.
+    /// All string/class/ARIA checks match empirically captured UIA trees (strict C# 5.0 syntax).
     /// </summary>
     public static class GeminiUISelectors
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string TargetAppVersion = "1.29.3";
         public const string MainWindowClass = "Chrome_WidgetWin_1";
         public const string MainWindowTitle = "Gemini";
         public const string RootWebAreaId = "RootWebArea";
         public const string GeminiAppUrlPrefix = "https://gemini.google.com/app/";
         public const string GeminiBaseUrl = "https://gemini.google.com/";
+        public const int MaxSlotTitleChars = 64;
 
         public static readonly string[] SidebarRegionNames = new string[] {
             "Side Navigation",
@@ -65,6 +66,19 @@ namespace GeminiAgentUia
             "停止生成",
             "停止响应",
             "停止"
+        };
+
+        public static readonly string[] KnownEmptyComposerPlaceholders = new string[] {
+            "Describe a task",
+            "Ask a follow-up",
+            "Ask Gemini",
+            "Enter a prompt here",
+            "描述任务",
+            "描述一项任务",
+            "继续追问",
+            "提出追问",
+            "问问 Gemini",
+            "在此输入提示"
         };
 
         public static readonly string[] TaskModeButtonNames = new string[] {
@@ -151,11 +165,12 @@ namespace GeminiAgentUia
         public const string TechnicalButtonIdPrefix = "tab_stop_";
 
         public static readonly HashSet<string> ForbiddenAllowScopeWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-            "always", "session", "remember", "forever", "all"
+            "always", "session", "remember", "forever", "all", "permanent", "workspace"
         };
 
         public static readonly string[] ForbiddenAllowScopeSubstrings = new string[] {
-            "始终", "总是", "永久", "整个会话", "本会话", "记住", "不再询问", "全部", "所有"
+            "始终", "总是", "永久", "会话", "整个会话", "本会话", "本次会话", "当前会话", "此会话", "该会话", "当次会话", "全会话",
+            "会话内", "会话期间", "记住", "不再询问", "全部", "所有"
         };
 
         public static readonly string[] NegativeAllowEnSubstrings = new string[] {
@@ -171,7 +186,7 @@ namespace GeminiAgentUia
         };
 
         public static readonly HashSet<string> ExplicitAllowOnceExactIds = new HashSet<string>(StringComparer.Ordinal) {
-            "tab_stop_允许一次"
+            "tab_stop_允许一次", "tab_stop_仅允许一次"
         };
 
         public static readonly HashSet<string> ExplicitAllowOnceLowerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
@@ -203,20 +218,20 @@ namespace GeminiAgentUia
         };
 
         public static readonly HashSet<string> PermanentAllowExactIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-            "tab_stop_始终允许", "tab_stop_允许整个会话", "tab_stop_本会话始终允许",
+            "tab_stop_始终允许", "tab_stop_允许整个会话", "tab_stop_本会话始终允许", "tab_stop_允许本次会话",
             "tab_stop_always_allow", "tab_stop_allow_always", "tab_stop_allow_session",
-            "tab_stop_allow_for_session", "tab_stop_allow_all"
+            "tab_stop_allow_for_session", "tab_stop_allow_this_session", "tab_stop_allow_all"
         };
 
         public static readonly string[] PermanentAllowEnPatterns = new string[] {
             @"^always\s+allow(?:\s+[a-z0-9 _-]{1,32})?$",
-            @"^allow\s+(?:always|all|for\s+(?:this\s+)?session|in\s+(?:this\s+)?session)(?:\s+[a-z0-9 _-]{1,32})?$"
+            @"^allow\s+(?:always|all|for\s+(?:this\s+|current\s+)?session|in\s+(?:this\s+|current\s+)?session|this\s+session)(?:\s+[a-z0-9 _-]{1,32})?$"
         };
 
         public static readonly string[] PermanentAllowZhPatterns = new string[] {
             @"^(?:始终|总是|永久)允许.{0,16}$",
-            @"^(?:本会话|整个会话|本次会话|当前会话)(?:内|中)?(?:始终|全部)?允许.{0,12}$",
-            @"^允许(?:整个会话|本会话|本次会话|全部|所有).{0,12}$"
+            @"^(?:本会话|整个会话|本次会话|当前会话|此会话|该会话|当次会话|会话)(?:内|中|期间)?(?:始终|全部)?允许.{0,12}$",
+            @"^允许(?:整个会话|本会话|本次会话|当前会话|此会话|该会话|当次会话|会话|全部|所有).{0,12}$"
         };
 
         // Sidebar Badge exact segment matching (ported from UISelectors.swift)
@@ -242,10 +257,23 @@ namespace GeminiAgentUia
             "未读", "有新消息", "unread"
         };
 
+        public static bool IsGeminiWebOriginUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            return Regex.IsMatch(url.Trim(), @"^https://gemini\.google\.com(?:/|[?#]|$)", RegexOptions.IgnoreCase);
+        }
+
+        public static bool IsGeminiNewChatWebUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            if (!string.IsNullOrEmpty(ExtractConversationIdFromUrl(url))) return false;
+            return Regex.IsMatch(url.Trim(), @"^https://gemini\.google\.com(?:(?:/|/app/?)|/u/\d+/app/?)?(?:[?#].*)?$", RegexOptions.IgnoreCase);
+        }
+
         public static string ExtractConversationIdFromUrl(string url)
         {
             if (string.IsNullOrEmpty(url)) return "";
-            Match m = Regex.Match(url, @"/app/([0-9a-fA-F]{1,16})(?:[/?#]|$)");
+            Match m = Regex.Match(url.Trim(), @"^https://gemini\.google\.com(?:/u/\d+)?/app/(?:c_)?([0-9a-fA-F]{1,32})(?:[/?#]|$)", RegexOptions.IgnoreCase);
             if (!m.Success) return "";
             return "c_" + m.Groups[1].Value.ToLowerInvariant();
         }
@@ -254,19 +282,26 @@ namespace GeminiAgentUia
         {
             if (string.IsNullOrEmpty(convId)) return "";
             string s = convId.Trim();
-            if (s.StartsWith("https://") || s.StartsWith("http://"))
+            if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                s.IndexOf("://", StringComparison.Ordinal) >= 0)
             {
                 return ExtractConversationIdFromUrl(s);
             }
-            if (s.StartsWith("sidebar.conversation."))
+            if (s.StartsWith("sidebar.conversation.", StringComparison.OrdinalIgnoreCase))
             {
                 s = s.Substring("sidebar.conversation.".Length);
             }
             if (s.StartsWith("c_", StringComparison.OrdinalIgnoreCase))
             {
-                return "c_" + s.Substring(2).ToLowerInvariant();
+                string hexPart = s.Substring(2);
+                if (Regex.IsMatch(hexPart, @"^[0-9a-fA-F]{1,32}$"))
+                {
+                    return "c_" + hexPart.ToLowerInvariant();
+                }
+                return "";
             }
-            if (Regex.IsMatch(s, @"^[0-9a-fA-F]{1,16}$"))
+            if (Regex.IsMatch(s, @"^[0-9a-fA-F]{1,32}$"))
             {
                 return "c_" + s.ToLowerInvariant();
             }
@@ -310,11 +345,29 @@ namespace GeminiAgentUia
             return null;
         }
 
+        public static bool IsRenameModalText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string trimmed = text.Trim();
+            if (trimmed.Length == 0) return false;
+            if (ExtractToolConfirmationName(trimmed) != null) return false;
+            string low = trimmed.ToLowerInvariant();
+            for (int i = 0; i < ModalConfirmForbiddenSubstrings.Length; i++)
+            {
+                if (low.Contains(ModalConfirmForbiddenSubstrings[i])) return false;
+            }
+            for (int i = 0; i < RenameModalSubstrings.Length; i++)
+            {
+                if (low.Contains(RenameModalSubstrings[i])) return true;
+            }
+            return false;
+        }
+
         public static string ClassifySidebarBadge(string desc)
         {
-            if (string.IsNullOrEmpty(desc)) return BadgeNames.None;
+            if (string.IsNullOrEmpty(desc)) return BadgeNames.Unknown;
             string trimmed = desc.Trim();
-            if (trimmed.Length == 0) return BadgeNames.None;
+            if (trimmed.Length == 0) return BadgeNames.Unknown;
 
             string[] parts = trimmed.Split(BadgeSeparators, StringSplitOptions.RemoveEmptyEntries);
             List<string> segs = new List<string>();
@@ -323,7 +376,7 @@ namespace GeminiAgentUia
                 string s = parts[i].Trim().ToLowerInvariant();
                 if (s.Length > 0) segs.Add(s);
             }
-            if (segs.Count == 0) return BadgeNames.None;
+            if (segs.Count == 0) return BadgeNames.Unknown;
 
             HashSet<string> matched = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < segs.Count; i++)
@@ -334,6 +387,30 @@ namespace GeminiAgentUia
             if (matched.Count > 1) return BadgeNames.Unknown;
             string tail = ExactBadgeForSegment(segs[segs.Count - 1]);
             return tail != null ? tail : BadgeNames.None;
+        }
+
+        public static string StripSidebarBadgeSuffix(string desc)
+        {
+            if (string.IsNullOrEmpty(desc)) return "";
+            string cur = desc.Trim();
+            while (cur.Length > 0)
+            {
+                int lastSep = cur.LastIndexOfAny(BadgeSeparators);
+                if (lastSep <= 0) break;
+                string tail = cur.Substring(lastSep + 1).Trim();
+                if (tail.Length == 0)
+                {
+                    cur = cur.Substring(0, lastSep).Trim();
+                    continue;
+                }
+                if (ExactBadgeForSegment(tail.ToLowerInvariant()) != null)
+                {
+                    cur = cur.Substring(0, lastSep).Trim();
+                    continue;
+                }
+                break;
+            }
+            return cur;
         }
 
         private static string ExactBadgeForSegment(string seg)
@@ -349,6 +426,28 @@ namespace GeminiAgentUia
         public static bool IsStableStoppedBadge(string badge)
         {
             return badge == BadgeNames.None || badge == BadgeNames.Unread || badge == BadgeNames.Failed;
+        }
+
+        public static bool IsPreSendIdleBadge(string badge)
+        {
+            return badge == BadgeNames.None || badge == BadgeNames.Unread;
+        }
+
+        public static string ClassifyStopFailureMessage(
+            bool convFound,
+            bool convSelected,
+            bool sawUncertain,
+            bool sawStopButton,
+            string lastBadge)
+        {
+            if (!convFound) return "conversation_lost_during_stop";
+            if (!convSelected) return "conversation_deselected_during_stop";
+            if (sawUncertain) return "stop_verification_uncertain";
+            if (!sawStopButton && lastBadge == BadgeNames.InProgress) return "stop_button_absent_while_in_progress";
+            if (lastBadge == BadgeNames.NeedsAttention) return "stop_blocked_by_pending_approval";
+            if (lastBadge == BadgeNames.PendingSend) return "stop_blocked_by_pending_send";
+            if (lastBadge == BadgeNames.Unknown) return "stop_badge_unknown";
+            return "stop_timeout";
         }
     }
 }

@@ -7,8 +7,10 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
-from typing import Any
+import uuid
+from typing import Any, Callable, Optional
 
 from gemini_agent.ax_client import AXClient
 from gemini_agent.config import AgentConfig, canonical_path, format_cli_command
@@ -243,11 +245,23 @@ async def _handle_manage_pool(
     return out, not bool(out.get("ok"))
 
 
+_STDOUT_BINARY_LOCK = threading.Lock()
+
+
+def _write_stdout_utf8_json(obj: dict[str, Any]) -> None:
+    """统一通过二进制标准输出流显式按 UTF-8 写出单行 JSON，彻底避免 Windows 默认代码页乱码或编码异常。"""
+    raw = (json.dumps(obj, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    with _STDOUT_BINARY_LOCK:
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+
+
 async def execute_bridge_request(
     req: dict[str, Any],
     *,
     config: AgentConfig | None = None,
     daemon_client: DaemonClient | None = None,
+    event_sink: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> tuple[dict[str, Any], bool]:
     """执行单次桥接工具调用，返回 (结构化载荷, is_error)。
 
@@ -302,10 +316,15 @@ async def execute_bridge_request(
         _require_str(args, "dir")
         _require_str(args, "text")
         _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
-    elif tool_name in {"get_task", "get_result", "cancel"}:
+    elif tool_name in {"get_task", "get_result"}:
         _require_str(args, "task_id")
         if tool_name == "get_task":
             _optional_number(args, "wait_seconds", 0.0, lo=0.0, hi=30.0)
+    elif tool_name == "cancel":
+        raw_tid_c = str(args.get("task_id") or "").strip()
+        raw_creq_c = str(args.get("client_request_id") or req.get("client_request_id") or "").strip()
+        if not raw_tid_c and not raw_creq_c:
+            _require_str(args, "task_id")
     elif tool_name == "prepare_pool":
         if not allow_ui_setup:
             return {
@@ -342,7 +361,7 @@ async def execute_bridge_request(
     )
     if daemon_client is None and needs_native_helper:
         ax = AXClient(cfg)
-        if not ax.is_binary_ready():
+        if not ax.is_invocation_binary_ready():
             spawn_info = ax.spawn_background_build()
             if spawn_info.get("failed"):
                 return {
@@ -356,7 +375,7 @@ async def execute_bridge_request(
             warmup_cap = min(warmup_raw, max(0.2, _remaining_budget() - 10.0))
             deadline = time.monotonic() + max(0.2, min(45.0, warmup_cap))
             while time.monotonic() < deadline:
-                if ax.is_binary_ready():
+                if ax.is_invocation_binary_ready():
                     break
                 st = ax.read_build_status()
                 if st and st.get("state") == "failed":
@@ -369,7 +388,7 @@ async def execute_bridge_request(
                     }, True
                 if st and st.get("state") == "building" and st.get("process_alive") is False:
                     started_at = float(st.get("started_at") or st.get("updated_at") or 0.0)
-                    if (time.time() - started_at) > 2.0 and not ax.is_binary_ready():
+                    if (time.time() - started_at) > 2.0 and not ax.is_invocation_binary_ready():
                         return {
                             "ok": False,
                             "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
@@ -381,7 +400,7 @@ async def execute_bridge_request(
                             ),
                         }, True
                 await asyncio.sleep(0.25)
-            if not ax.is_binary_ready():
+            if not ax.is_invocation_binary_ready():
                 st_end = ax.read_build_status()
                 if st_end and st_end.get("state") == "failed":
                     return {
@@ -454,13 +473,45 @@ async def execute_bridge_request(
         out_a["wait_seconds"] = capped
         return out_a
 
-    async def _run_submit_with_abort_guard(call_args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    if tool_name == "cancel" and not str(args.get("task_id") or "").strip():
+        creq_cancel = str(args.get("client_request_id") or req.get("client_request_id") or "").strip()
+        try:
+            c_resp = await client.call(
+                "cancel",
+                {"task_id": "", "client_request_id": creq_cancel, "caller_id": caller_id},
+                timeout_sec=5.0,
+                auto_start=False,
+            )
+        except (RuntimeError, OSError, FileNotFoundError):
+            return {"ok": True, "code": 0, "pre_cancelled": False, "message": "Daemon not running."}, False
+        return c_resp, not bool(c_resp.get("ok"))
+
+    async def _run_submit_with_abort_guard(call_args: dict[str, Any], *, attempt_suffix: str = "") -> tuple[dict[str, Any], bool]:
         submitted_tids: list[str] = []
         submitted_ev = asyncio.Event()
+        base_creq = str(req.get("client_request_id") or "").strip() or f"breq_{uuid.uuid4().hex[:20]}"
+        eff_creq = f"{base_creq}{attempt_suffix}"[:128]
+        if event_sink is not None:
+            try:
+                event_sink({"bridge_event": "submit_started", "client_request_id": eff_creq, "caller_id": caller_id})
+            except Exception:
+                pass
 
         def _on_sub(tid: str) -> None:
             submitted_tids.append(tid)
             submitted_ev.set()
+            if event_sink is not None:
+                try:
+                    event_sink(
+                        {
+                            "bridge_event": "task_submitted",
+                            "task_id": tid,
+                            "client_request_id": eff_creq,
+                            "caller_id": caller_id,
+                        }
+                    )
+                except Exception:
+                    pass
 
         call_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
             server._call_tool(
@@ -468,28 +519,63 @@ async def execute_bridge_request(
                 _cap_wait_args(call_args),
                 on_submitted=_on_sub,
                 plugin_options=plugin_opts,
+                client_request_id=eff_creq,
             )
         )
         try:
             res = await asyncio.shield(call_task)
         except asyncio.CancelledError:
             # 外部 abort 意味着调用方已丢弃本次请求响应（永远拿不到 task_id）：
-            # 若提交尚在飞行竞态窗，最多等待 0.8s 盯住 submitted_ev（不受 25s wait_task 阻塞），
-            # 一旦确认任务已落库产生 tid，立即取消本地等待协程并向 Daemon 补发 cancel 彻底杜绝孤儿任务！
-            if not submitted_ev.is_set():
-                try:
-                    await asyncio.wait_for(submitted_ev.wait(), timeout=0.8)
-                except Exception:
-                    pass
+            # 1) 立即取消本地 call_task，防止尚未发出的 submit 协程在后续 await 期间继续推进；
+            # 2) 不经过 ping 往返探测，直接通过预先生成的 client_request_id 向已运行的 Daemon 登记预取消/取消！
             if not call_task.done():
                 call_task.cancel()
-            if submitted_tids:
+            cancel_confirmed = False
+            known_tid = submitted_tids[0] if submitted_tids else ""
+            try:
+                c_resp = await client.call(
+                    "cancel",
+                    {
+                        "task_id": known_tid,
+                        "client_request_id": eff_creq,
+                        "caller_id": caller_id,
+                    },
+                    timeout_sec=3.0,
+                    auto_start=False,
+                )
+                cancel_confirmed = bool(isinstance(c_resp, dict) and c_resp.get("ok"))
+            except Exception:
+                cancel_confirmed = False
+            try:
+                await asyncio.wait({call_task}, timeout=0.25)
+            except Exception:
+                pass
+            late_tid = submitted_tids[0] if submitted_tids else ""
+            if late_tid and late_tid != known_tid:
                 try:
-                    await client.call(
+                    c_resp2 = await client.call(
                         "cancel",
-                        {"task_id": submitted_tids[0], "caller_id": caller_id},
-                        timeout_sec=1.5,
+                        {
+                            "task_id": late_tid,
+                            "client_request_id": eff_creq,
+                            "caller_id": caller_id,
+                        },
+                        timeout_sec=3.0,
                         auto_start=False,
+                    )
+                    cancel_confirmed = bool(isinstance(c_resp2, dict) and c_resp2.get("ok"))
+                    known_tid = late_tid
+                except Exception:
+                    pass
+            if event_sink is not None:
+                try:
+                    event_sink(
+                        {
+                            "bridge_event": "abort_cancelled",
+                            "task_id": known_tid,
+                            "client_request_id": eff_creq,
+                            "cancel_confirmed": cancel_confirmed,
+                        }
                     )
                 except Exception:
                     pass
@@ -532,7 +618,7 @@ async def execute_bridge_request(
                 err_out = dict(prep_resp)
                 err_out["auto_prepare_attempted"] = True
                 return err_out, True
-            payload, is_error = await _run_submit_with_abort_guard(args)
+            payload, is_error = await _run_submit_with_abort_guard(args, attempt_suffix="_retry1")
             created_list = prep_resp.get("created") or []
             if created_list:
                 payload = dict(payload)
@@ -546,9 +632,15 @@ async def execute_bridge_request(
     return payload, is_error
 
 
-async def _run_main_async(req: dict[str, Any], cfg: AgentConfig) -> tuple[dict[str, Any], bool]:
+async def _run_main_async(
+    req: dict[str, Any],
+    cfg: AgentConfig,
+    *,
+    enable_stdin_abort_watch: bool = True,
+) -> tuple[dict[str, Any], bool]:
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
+    done_flag = threading.Event()
 
     def _on_term() -> None:
         if main_task is not None and not main_task.done():
@@ -560,13 +652,42 @@ async def _run_main_async(req: dict[str, Any], cfg: AgentConfig) -> tuple[dict[s
         except NotImplementedError:
             pass
 
-    return await execute_bridge_request(req, config=cfg)
+    if enable_stdin_abort_watch:
+        def _watch_stdin_abort() -> None:
+            while not done_flag.is_set():
+                try:
+                    raw_line = sys.stdin.buffer.readline()
+                except Exception:
+                    break
+                if not raw_line:
+                    break
+                try:
+                    cmd = _strict_json_loads(raw_line.decode("utf-8", errors="strict").strip())
+                except Exception:
+                    continue
+                if isinstance(cmd, dict) and cmd.get("action") == "abort":
+                    try:
+                        loop.call_soon_threadsafe(_on_term)
+                    except RuntimeError:
+                        pass
+                    break
+
+        threading.Thread(target=_watch_stdin_abort, daemon=True, name="bridge-stdin-abort").start()
+
+    sink = _write_stdout_utf8_json if bool(req.get("stream_events", False)) else None
+    try:
+        return await execute_bridge_request(req, config=cfg, event_sink=sink)
+    finally:
+        done_flag.set()
 
 
 def main() -> int:
     try:
-        raw = sys.stdin.read()
-        if not raw.strip():
+        first_line = sys.stdin.buffer.readline()
+        if not first_line:
+            raise ValueError("Empty bridge request.")
+        raw = first_line.decode("utf-8", errors="strict").strip()
+        if not raw:
             raise ValueError("Empty bridge request.")
         req = _strict_json_loads(raw)
         if not isinstance(req, dict):
@@ -574,32 +695,18 @@ def main() -> int:
         state_override = os.environ.get("GEMINI_AGENT_STATE_DIR", "").strip() or None
         cfg = AgentConfig.load(state_override)
         payload, is_error = asyncio.run(_run_main_async(req, cfg))
-        sys.stdout.write(
-            json.dumps(
-                {"ok": not is_error, "is_error": is_error, "result": payload},
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n"
-        )
-        sys.stdout.flush()
+        _write_stdout_utf8_json({"ok": not is_error, "is_error": is_error, "result": payload})
         return 0
     except asyncio.CancelledError:
         return 130
     except Exception as exc:
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "ok": False,
-                    "is_error": True,
-                    "result": {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": str(exc)},
-                },
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n"
+        _write_stdout_utf8_json(
+            {
+                "ok": False,
+                "is_error": True,
+                "result": {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": str(exc)},
+            }
         )
-        sys.stdout.flush()
         return 0
 
 

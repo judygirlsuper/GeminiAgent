@@ -48,8 +48,12 @@ class TestMagpiePluginPackagingSync(unittest.TestCase):
             c_market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
             self.assertEqual(c_market["plugins"][0]["source"], "./")
             mcp_json = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
-            self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/mcp_entry.sh", mcp_json["mcpServers"]["gemini-agent"]["args"])
-            self.assertTrue(os.access(REPO_ROOT / "scripts" / "mcp_entry.sh", os.X_OK))
+            self.assertEqual(mcp_json["mcpServers"]["gemini-agent"]["command"], "node")
+            self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/mcp_entry.mjs", mcp_json["mcpServers"]["gemini-agent"]["args"])
+            self.assertTrue((REPO_ROOT / "scripts" / "mcp_entry.mjs").is_file())
+            self.assertTrue((REPO_ROOT / "scripts" / "mcp_entry.cmd").is_file())
+            if os.name != "nt":
+                self.assertTrue(os.access(REPO_ROOT / "scripts" / "mcp_entry.sh", os.X_OK))
 
         for rel in (
             "package.json",
@@ -58,6 +62,8 @@ class TestMagpiePluginPackagingSync(unittest.TestCase):
             ".claude-plugin/plugin.json",
             ".claude-plugin/marketplace.json",
             ".mcp.json",
+            "scripts/mcp_entry.mjs",
+            "scripts/mcp_entry.cmd",
             "scripts/mcp_entry.sh",
             "skills/gemini-app-subagent/SKILL.md",
             "agents/gemini-worker.md",
@@ -77,30 +83,54 @@ class TestMagpiePluginPackagingSync(unittest.TestCase):
                 parser.parse_args(["setup-agent", "--agent", "claude"])
 
     def test_mcp_entry_shell_starts_and_replies_jsonrpc_from_any_cwd(self) -> None:
+        entry_mjs = REPO_ROOT / "scripts" / "mcp_entry.mjs"
         entry_sh = REPO_ROOT / "scripts" / "mcp_entry.sh"
-        if not entry_sh.is_file():
-            self.skipTest("scripts/mcp_entry.sh not present in trimmed package")
-        tmp = Path(tempfile.mkdtemp(prefix="ga-entry-test-", dir="/tmp"))
+        if not entry_mjs.is_file() and not entry_sh.is_file():
+            self.skipTest("scripts/mcp_entry.* not present in trimmed package")
+        tmp = Path(tempfile.mkdtemp(prefix="ga-entry-test-"))
         try:
-            proc = subprocess.run(
-                ["bash", str(entry_sh)],
-                cwd=str(tmp),
-                input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env={
-                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                    "HOME": str(tmp),
-                    "GEMINI_AGENT_STATE_DIR": str(tmp / "state"),
-                    "GEMINI_AGENT_PYTHON": sys.executable,
-                },
+            rpc_input = (
+                '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n'
+                '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
-            by_id = {x["id"]: x for x in lines}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "gemini-agent")
-            self.assertEqual(by_id[2]["result"], {})
+            child_env = {
+                **os.environ,
+                "HOME": str(tmp),
+                "GEMINI_AGENT_STATE_DIR": str(tmp / "state"),
+                "GEMINI_AGENT_PYTHON": sys.executable,
+            }
+            node = shutil.which("node")
+            if node and entry_mjs.is_file():
+                proc_mjs = subprocess.run(
+                    [node, str(entry_mjs)],
+                    cwd=str(tmp),
+                    input=rpc_input,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    env=child_env,
+                )
+                self.assertEqual(proc_mjs.returncode, 0, proc_mjs.stderr)
+                lines_mjs = [json.loads(ln) for ln in proc_mjs.stdout.splitlines() if ln.strip()]
+                by_id_mjs = {x["id"]: x for x in lines_mjs}
+                self.assertEqual(by_id_mjs[1]["result"]["serverInfo"]["name"], "gemini-agent")
+                self.assertEqual(by_id_mjs[2]["result"], {})
+
+            if os.name != "nt" and entry_sh.is_file():
+                proc = subprocess.run(
+                    ["bash", str(entry_sh)],
+                    cwd=str(tmp),
+                    input=rpc_input,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    env=child_env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+                by_id = {x["id"]: x for x in lines}
+                self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "gemini-agent")
+                self.assertEqual(by_id[2]["result"], {})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -143,7 +173,7 @@ console.log(JSON.stringify({ ok: true, tools: names }));
 
 class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ga-bridge-", dir="/tmp"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="ga-bridge-", dir=("/tmp" if os.path.isdir("/tmp") else None)))
         self.mount = self.tmp / "mount"
         self.proj = self.mount / "proj"
         self.state_dir = self.tmp / "state"
@@ -769,17 +799,55 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertIn("partial report payload", enriched_p["result"]["content"])
         self.assertIn("quality_gate", enriched_p["warning"])
 
-        # 4) P1-4: 带 wait_seconds > 0 时，abort 发生在 submit RPC 返回前的飞行竞态窗，也必须通过 submitted_ev 精准补发 cancel 消除孤儿任务
+        # 4) P1-4 / Round-4 #1 & #11:
+        #    (a) Pre-admission abort (submit RPC cancelled before reaching daemon) must create 0 tasks;
+        #    (b) Post-admission in-flight return abort (daemon admitted task, response still in-flight, submitted_tids empty)
+        #        must immediately cancel via client_request_id without waiting on ping!
         self.fake_ax.write_delay_sec = 0.6
         orig_call = self.client.call
 
-        async def _delayed_submit_call(method: str, params: object = None, **kw: object) -> dict[str, object]:
+        async def _pre_admit_delayed_submit(method: str, params: object = None, **kw: object) -> dict[str, object]:
             if method == "submit":
-                await asyncio.sleep(0.18)
+                await asyncio.sleep(0.2)
+            return await orig_call(method, params, **kw)  # type: ignore[arg-type]
+
+        admitted_ev = asyncio.Event()
+
+        async def _post_admit_delayed_return(method: str, params: object = None, **kw: object) -> dict[str, object]:
+            if method == "submit":
+                res_sub = await orig_call(method, params, **kw)  # type: ignore[arg-type]
+                admitted_ev.set()
+                await asyncio.sleep(0.25)
+                return res_sub
             return await orig_call(method, params, **kw)  # type: ignore[arg-type]
 
         try:
-            with mock.patch.object(self.client, "call", side_effect=_delayed_submit_call):
+            with mock.patch.object(self.client, "call", side_effect=_pre_admit_delayed_submit):
+                pre_task = asyncio.create_task(
+                    execute_bridge_request(
+                        {
+                            "tool": "submit",
+                            "arguments": {"dir": str(self.proj), "brief_text": "pre-admit abort test", "wait_seconds": 25},
+                            "caller_id": "abort_pre_tester",
+                        },
+                        config=self.cfg,
+                        daemon_client=self.client,
+                    )
+                )
+                await asyncio.sleep(0.04)
+                pre_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pre_task
+
+            pre_tasks = self.scheduler.store.list_tasks(
+                caller_id="magpie_abort_pre_tester",
+                allow_all_callers=False,
+                include_terminal=True,
+                limit=5,
+            )
+            self.assertEqual(len(pre_tasks), 0)
+
+            with mock.patch.object(self.client, "call", side_effect=_post_admit_delayed_return):
                 bridge_task = asyncio.create_task(
                     execute_bridge_request(
                         {
@@ -791,7 +859,8 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
                         daemon_client=self.client,
                     )
                 )
-                await asyncio.sleep(0.05)  # 此时 submit 尚在 0.18s 飞行中，submitted_tids 为空
+                await asyncio.wait_for(admitted_ev.wait(), timeout=5.0)
+                # 此时 Daemon 已准入落库，但 submit RPC 响应仍在 0.25s 返回途中（submitted_tids 为空）
                 bridge_task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await bridge_task

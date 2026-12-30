@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -19,9 +20,12 @@ from gemini_agent.win_compat import IS_WINDOWS, hidden_popen_kwargs, is_reparse_
 
 if IS_WINDOWS:
     from gemini_agent.win_compat import (
+        ensure_no_reparse_in_raw_path,
         ensure_win_private_dir,
         restrict_win_file_acl,
         verify_win_private_path,
+        win_copy_file_dacl,
+        win_create_private_temp_file,
     )
 
 
@@ -75,12 +79,23 @@ def canonical_path(raw: str | Path) -> str:
     return os.path.realpath(str(p))
 
 
+_PS_SINGLE_QUOTES_RE = re.compile(r"['\u2018\u2019\u201a\u201b]")
+
+
+def quote_powershell_literal(val: str | Path) -> str:
+    """PowerShell 单引号字面量转义：同时双写 ASCII 单引号与 PowerShell 词法器识别的全部弯单引号（U+2018..U+201B），
+    彻底阻断 &、;、$、反引号、双引号及弯单引号提前闭合注入。
+    """
+    return "'" + _PS_SINGLE_QUOTES_RE.sub(lambda m: m.group(0) * 2, str(val)) + "'"
+
+
 def format_cli_command(*cli_args: str) -> str:
     """生成可在任意工作目录直接复制执行的 CLI 命令（自动带入当前包根目录 PYTHONPATH）。"""
     if IS_WINDOWS:
-        tail = " ".join(subprocess.list2cmdline([str(a)]) for a in cli_args)
-        py_bin = subprocess.list2cmdline([sys.executable or "python"])
-        return f'$env:PYTHONPATH="{PACKAGE_ROOT}"; & {py_bin} -m gemini_agent.cli {tail}'.strip()
+        pkg_lit = quote_powershell_literal(PACKAGE_ROOT)
+        py_lit = quote_powershell_literal(sys.executable or "python")
+        tail = " ".join(quote_powershell_literal(str(a)) for a in cli_args)
+        return f"$env:PYTHONPATH={pkg_lit}; & {py_lit} -m gemini_agent.cli {tail}".strip()
     pkg_quoted = shlex.quote(str(PACKAGE_ROOT))
     tail = " ".join(shlex.quote(str(a)) for a in cli_args)
     return f"PYTHONPATH={pkg_quoted} python3 -m gemini_agent.cli {tail}".strip()
@@ -120,18 +135,23 @@ def atomic_write_bytes(
         ensure_private_dir(path.parent, 0o700)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
+    if IS_WINDOWS and (private_parent or (mode & 0o077) == 0):
+        fd, tmp_path = win_create_private_temp_file(path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
     try:
         if IS_WINDOWS:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            if private_parent:
-                restrict_win_file_acl(tmp_path)
             if is_reparse_point_path(path):
                 raise PermissionError(f"拒绝覆盖符号链接或 Reparse Point：{path}")
+            if private_parent or (mode & 0o077) == 0:
+                restrict_win_file_acl(tmp_path)
+            elif path.exists():
+                win_copy_file_dacl(path, tmp_path)
             os.replace(str(tmp_path), str(path))
         else:
             os.chmod(tmp_path, mode)
@@ -276,7 +296,11 @@ class AgentConfig:
     @classmethod
     def load(cls, state_dir: Optional[str | Path] = None) -> "AgentConfig":
         raw_state = state_dir or os.environ.get("GEMINI_AGENT_STATE_DIR", "").strip()
-        resolved_state = Path(canonical_path(raw_state)) if raw_state else DEFAULT_STATE_DIR
+        if IS_WINDOWS and raw_state:
+            # Windows 上保留经原始路径无重解析点校验的绝对路径（不在 ensure_dirs 钉住祖先链前提前调 realpath 解析）
+            resolved_state = ensure_no_reparse_in_raw_path(raw_state)
+        else:
+            resolved_state = Path(canonical_path(raw_state)) if raw_state else DEFAULT_STATE_DIR
         helper_override_raw = os.environ.get("GEMINI_AGENT_HELPER_BIN", "").strip()
         helper_override = Path(canonical_path(helper_override_raw)) if helper_override_raw else None
         diag_dir_raw = os.environ.get("GEMINI_AGENT_DIAGNOSTIC_LOG_DIR", "").strip()
@@ -404,6 +428,8 @@ class PolicyStore:
                     file_name=self.policy_file.name,
                     max_bytes=2 * 1024 * 1024,
                     require_single_link=True,
+                    private_from_idx=0,
+                    require_private_file=True,
                 )
             except Exception as exc:
                 if strict:

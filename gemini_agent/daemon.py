@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import math
@@ -21,19 +22,56 @@ import time
 from pathlib import Path
 from typing import Any, Optional, TextIO
 
-from gemini_agent.config import AgentConfig, atomic_write_bytes, atomic_write_json, ensure_private_dir
+from gemini_agent.config import AgentConfig, atomic_write_bytes, atomic_write_json, canonical_path, ensure_private_dir
 from gemini_agent.models import ExitCode, IsolationMode, ToolApprovalMode
 from gemini_agent.scheduler import TaskScheduler, normalize_slot_prefix
 from gemini_agent.win_compat import (
     IS_WINDOWS,
     acquire_file_lock,
     detached_popen_kwargs,
+    exclusive_file_lock,
+    is_pid_alive,
     is_reparse_point_path,
     release_file_lock,
 )
 
-# 调大 StreamReader 读取上限至 16 MiB（避免 Python 3.9 默认 64 KiB 上限在长任务书时崩溃）
+if IS_WINDOWS:
+    from gemini_agent.win_compat import (
+        verify_win_private_path,
+        win_open_locked_instance_file,
+        win_read_private_file_bytes,
+    )
+
+# 调大已认证连接的 StreamReader 读取上限至 16 MiB（避免 Python 3.9 默认 64 KiB 上限在长任务书时崩溃）
 MAX_IPC_LINE_BYTES = 16 * 1024 * 1024
+MAX_UNAUTH_CLIENTS = 16
+MAX_UNAUTH_LINE_BYTES = 4096
+AUTH_TIMEOUT_SEC = 5.0
+WIN_ENDPOINT_PROTOCOL_VERSION = 2
+
+
+class LegacyDaemonRunningError(RuntimeError):
+    """检测到协议版本不兼容的守护进程仍持有单实例锁运行时抛出（绝不向未认证监听者发送令牌或擅自中断在途任务）。"""
+
+    def __init__(self, pid: int, endpoint: dict[str, Any], state_dir: str = ""):
+        pv = endpoint.get("protocol_version", 1)
+        loc = f" at {state_dir}" if state_dir else ""
+        super().__init__(
+            f"Incompatible GeminiAgent daemon (protocol_version={pv}, pid={pid}) is holding state lock{loc}; "
+            f"wait for active tasks/idle timeout or stop pid {pid} and retry."
+        )
+        self.pid = pid
+        self.endpoint = endpoint
+
+
+def _compute_daemon_server_proof(token: str, client_nonce: str, server_nonce: str, pid: int) -> str:
+    msg = f"ga-server-v1:{client_nonce}:{server_nonce}:{pid}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _compute_daemon_client_proof(token: str, client_nonce: str, server_nonce: str, pid: int) -> str:
+    msg = f"ga-client-v1:{client_nonce}:{server_nonce}:{pid}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
 def _strict_json_loads(raw: str) -> Any:
@@ -80,6 +118,7 @@ class SupervisorDaemon:
         self._bound_port: int = 0
         self._last_activity_mono: float = time.monotonic()
         self._active_rpc_clients: int = 0
+        self._unauthenticated_clients: int = 0
         self._idle_watch_task: Optional[asyncio.Task[None]] = None
 
     def _get_stop_event(self) -> asyncio.Event:
@@ -93,21 +132,22 @@ class SupervisorDaemon:
         ensure_private_dir(self.config.state_dir, 0o700)
         lock_path = self.config.daemon_lock_path
         if IS_WINDOWS:
-            if is_reparse_point_path(lock_path):
-                raise RuntimeError(f"锁文件为 Reparse Point，拒绝启动：{lock_path}")
-            lf = lock_path.open("a+", encoding="utf-8")
             try:
-                acquire_file_lock(lf, non_blocking=True)
+                lf = win_open_locked_instance_file(lock_path, non_blocking=True, restrict_acl=True)
             except BlockingIOError as exc:
-                lf.close()
                 raise RuntimeError(f"同状态目录已有另一守护进程实例正在运行（lock={lock_path}）") from exc
+            try:
+                lf.seek(0)
+                lf.truncate()
+                lf.write(f"{os.getpid()}\n")
+                lf.flush()
             except BaseException:
+                try:
+                    release_file_lock(lf)
+                except OSError:
+                    pass
                 lf.close()
                 raise
-            lf.seek(0)
-            lf.truncate()
-            lf.write(f"{os.getpid()}\n")
-            lf.flush()
             self._lock_file = lf
             return
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -172,7 +212,7 @@ class SupervisorDaemon:
                     self._handle_client,
                     host="127.0.0.1",
                     port=0,
-                    limit=MAX_IPC_LINE_BYTES,
+                    limit=MAX_UNAUTH_LINE_BYTES,
                 )
                 sockets = self._server.sockets or []
                 if not sockets:
@@ -181,10 +221,12 @@ class SupervisorDaemon:
                 atomic_write_json(
                     self.config.daemon_endpoint_path,
                     {
+                        "protocol_version": WIN_ENDPOINT_PROTOCOL_VERSION,
                         "host": "127.0.0.1",
                         "port": self._bound_port,
                         "token": self._auth_token,
                         "pid": os.getpid(),
+                        "state_dir": canonical_path(self.config.state_dir),
                     },
                     mode=0o600,
                     private_parent=True,
@@ -291,19 +333,7 @@ class SupervisorDaemon:
                 stop_ev.set()
                 return
 
-    async def stop(self) -> None:
-        if self._idle_watch_task is not None:
-            self._idle_watch_task.cancel()
-            try:
-                await self._idle_watch_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._idle_watch_task = None
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-        await self.scheduler.shutdown()
+    def _cleanup_endpoint_and_pid_files(self) -> None:
         if IS_WINDOWS:
             ep_path = self.config.daemon_endpoint_path
             try:
@@ -326,16 +356,156 @@ class SupervisorDaemon:
                 self._bound_sock_stat = None
         pid_path = self.config.daemon_pid_path
         try:
-            if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            if pid_path.is_file() and not is_reparse_point_path(pid_path) and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_path.unlink()
         except OSError:
             pass
+
+    async def stop(self) -> None:
+        if self._idle_watch_task is not None:
+            self._idle_watch_task.cancel()
+            try:
+                await self._idle_watch_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._idle_watch_task = None
+        # 先移除端点与 PID 文件再释放监听端口，彻底消除端口关闭后被其他本地进程复用并误连的窗口
+        self._cleanup_endpoint_and_pid_files()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        await self.scheduler.shutdown()
+        self._cleanup_endpoint_and_pid_files()
         self._release_instance_lock()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        self._active_rpc_clients += 1
-        self._last_activity_mono = time.monotonic()
+        if IS_WINDOWS and self._unauthenticated_clients >= MAX_UNAUTH_CLIENTS:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        authenticated = not IS_WINDOWS
+        if authenticated:
+            self._active_rpc_clients += 1
+            self._last_activity_mono = time.monotonic()
+        else:
+            self._unauthenticated_clients += 1
+
         try:
+            if not authenticated:
+                auth_deadline = time.monotonic() + AUTH_TIMEOUT_SEC
+                pending_challenge: Optional[tuple[str, str]] = None
+                for _frame_idx in range(2):
+                    rem = auth_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return
+                    try:
+                        raw = await asyncio.wait_for(reader.readline(), timeout=rem)
+                    except (asyncio.TimeoutError, ValueError):
+                        resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "Pre-auth handshake timed out or exceeded size limit."}
+                        writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        return
+                    if not raw:
+                        return
+                    if len(raw) > MAX_UNAUTH_LINE_BYTES:
+                        resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "Pre-auth frame too large."}
+                        writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        return
+                    try:
+                        req = _strict_json_loads(raw.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            raise ValueError("Request must be a JSON object.")
+                    except Exception as exc:
+                        resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Invalid RPC request: {exc}"}
+                        writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        return
+
+                    m_name = req.get("method")
+                    if m_name == "__hello__":
+                        c_nonce = req.get("client_nonce")
+                        if pending_challenge is not None or not isinstance(c_nonce, str) or not (16 <= len(c_nonce) <= 128):
+                            resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": "Invalid __hello__ handshake."}
+                            writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                            await writer.drain()
+                            return
+                        s_nonce = secrets.token_hex(16)
+                        s_proof = _compute_daemon_server_proof(self._auth_token, c_nonce, s_nonce, os.getpid())
+                        pending_challenge = (c_nonce, s_nonce)
+                        hello_resp = {
+                            "ok": True,
+                            "code": 0,
+                            "pid": os.getpid(),
+                            "server_nonce": s_nonce,
+                            "server_proof": s_proof,
+                        }
+                        writer.write((json.dumps(hello_resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        continue
+
+                    if m_name == "__auth__":
+                        c_proof = req.get("client_proof")
+                        if (
+                            pending_challenge is None
+                            or not isinstance(c_proof, str)
+                            or not self._auth_token
+                            or not hmac.compare_digest(
+                                c_proof,
+                                _compute_daemon_client_proof(
+                                    self._auth_token,
+                                    pending_challenge[0],
+                                    pending_challenge[1],
+                                    os.getpid(),
+                                ),
+                            )
+                        ):
+                            resp = {"ok": False, "code": int(ExitCode.CALLER_FORBIDDEN), "error": "Invalid daemon client_proof."}
+                            writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                            await writer.drain()
+                            return
+                        self._unauthenticated_clients = max(0, self._unauthenticated_clients - 1)
+                        authenticated = True
+                        self._active_rpc_clients += 1
+                        self._last_activity_mono = time.monotonic()
+                        if hasattr(reader, "_limit"):
+                            reader._limit = MAX_IPC_LINE_BYTES  # type: ignore[attr-defined]
+                        writer.write((json.dumps({"ok": True, "code": 0}, ensure_ascii=False) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        break
+
+                    # 兼容直接单帧携带 auth_token 的短请求（认证失败立即断开连接）
+                    supplied = req.get("auth_token")
+                    if (
+                        pending_challenge is not None
+                        or not isinstance(supplied, str)
+                        or not self._auth_token
+                        or not hmac.compare_digest(supplied, self._auth_token)
+                    ):
+                        resp = {"ok": False, "code": int(ExitCode.CALLER_FORBIDDEN), "error": "Invalid or missing daemon auth_token."}
+                        writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        return
+                    self._unauthenticated_clients = max(0, self._unauthenticated_clients - 1)
+                    authenticated = True
+                    self._active_rpc_clients += 1
+                    self._last_activity_mono = time.monotonic()
+                    if hasattr(reader, "_limit"):
+                        reader._limit = MAX_IPC_LINE_BYTES  # type: ignore[attr-defined]
+                    resp = await self._dispatch_rpc(req)
+                    self._last_activity_mono = time.monotonic()
+                    writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    break
+
+                if not authenticated:
+                    return
+
             while True:
                 try:
                     raw = await reader.readline()
@@ -354,22 +524,18 @@ class SupervisorDaemon:
                 except Exception as exc:
                     resp = {"ok": False, "code": int(ExitCode.INVALID_ARGS), "error": f"Invalid RPC request: {exc}"}
                 else:
-                    if IS_WINDOWS:
-                        supplied = req.get("auth_token")
-                        if not isinstance(supplied, str) or not self._auth_token or not hmac.compare_digest(supplied, self._auth_token):
-                            resp = {"ok": False, "code": int(ExitCode.CALLER_FORBIDDEN), "error": "Invalid or missing daemon auth_token."}
-                        else:
-                            resp = await self._dispatch_rpc(req)
-                    else:
-                        resp = await self._dispatch_rpc(req)
+                    resp = await self._dispatch_rpc(req)
                 self._last_activity_mono = time.monotonic()
                 writer.write((json.dumps(resp, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
                 await writer.drain()
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
-            self._active_rpc_clients = max(0, self._active_rpc_clients - 1)
-            self._last_activity_mono = time.monotonic()
+            if authenticated:
+                self._active_rpc_clients = max(0, self._active_rpc_clients - 1)
+                self._last_activity_mono = time.monotonic()
+            else:
+                self._unauthenticated_clients = max(0, self._unauthenticated_clients - 1)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -414,6 +580,7 @@ class SupervisorDaemon:
                     caller_id=caller_id,
                     client_name=str(params.get("client_name") or ""),
                     slot_prefix=slot_prefix,
+                    client_request_id=str(params.get("client_request_id") or ""),
                     timeout_sec=params.get("timeout_sec"),
                     reserve_sec=params.get("reserve_sec"),
                     isolation=iso,
@@ -457,7 +624,11 @@ class SupervisorDaemon:
                 )
 
             if method == "cancel":
-                return await self.scheduler.cancel_task(str(params.get("task_id") or ""), caller_id=caller_id)
+                return await self.scheduler.cancel_task(
+                    str(params.get("task_id") or ""),
+                    caller_id=caller_id,
+                    client_request_id=str(params.get("client_request_id") or ""),
+                )
 
             if method == "list_tasks":
                 tasks = self.scheduler.store.list_tasks(
@@ -600,10 +771,11 @@ class DaemonClient:
 
     def _read_win_endpoint(self) -> Optional[dict[str, Any]]:
         ep_path = self.config.daemon_endpoint_path
-        if not ep_path.is_file() or is_reparse_point_path(ep_path):
+        if not ep_path.exists() and not is_reparse_point_path(ep_path):
             return None
         try:
-            data = json.loads(ep_path.read_text(encoding="utf-8"))
+            raw_bytes = win_read_private_file_bytes(ep_path, max_bytes=65536)
+            data = json.loads(raw_bytes.decode("utf-8"))
         except Exception:
             return None
         if not isinstance(data, dict):
@@ -612,28 +784,106 @@ class DaemonClient:
             return None
         port = data.get("port")
         token = data.get("token")
-        if not isinstance(port, int) or port <= 0 or port > 65535:
+        pid = data.get("pid")
+        if isinstance(port, bool) or not isinstance(port, int) or port <= 0 or port > 65535:
             return None
         if not isinstance(token, str) or len(token) < 32:
             return None
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not is_pid_alive(pid):
+            return None
+        ep_state = data.get("state_dir")
+        if ep_state is not None:
+            try:
+                if os.path.normcase(canonical_path(str(ep_state))) != os.path.normcase(canonical_path(self.config.state_dir)):
+                    return None
+            except Exception:
+                return None
         return data
 
+    async def _handle_incompatible_win_endpoint(self, ep: dict[str, Any]) -> None:
+        """安全处理 protocol_version 不匹配的端点文件：
+        - 绝不向未经 v2 __hello__ HMAC 身份证明的监听者发送 auth_token 或 shutdown；
+        - 始终先获取单实例 daemon.lock（由 OPEN_ALWAYS 原子创建或锁定，禁止无锁删除），并在持锁后复检端点仍不兼容才删除；
+        - 若 daemon.lock 被占用，先短暂轮询等待新进程写完 v2 端点；仍不兼容则抛出 LegacyDaemonRunningError 交由用户决策。
+        """
+        ep_path = self.config.daemon_endpoint_path
+        lock_path = self.config.daemon_lock_path
+        try:
+            self.config.ensure_dirs()
+        except PermissionError:
+            raise
+        except OSError:
+            raise LegacyDaemonRunningError(int(ep["pid"]), ep, str(self.config.state_dir))
+
+        try:
+            with exclusive_file_lock(lock_path, non_blocking=True):
+                cur_locked_ep = self._read_win_endpoint()
+                if cur_locked_ep is None or cur_locked_ep.get("protocol_version") != WIN_ENDPOINT_PROTOCOL_VERSION:
+                    try:
+                        ep_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return
+        except BlockingIOError:
+            pass
+        except PermissionError:
+            raise
+        except OSError:
+            raise LegacyDaemonRunningError(int(ep["pid"]), ep, str(self.config.state_dir))
+
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            cur_ep = self._read_win_endpoint()
+            if cur_ep is None:
+                return
+            if cur_ep.get("protocol_version") == WIN_ENDPOINT_PROTOCOL_VERSION:
+                return
+            await asyncio.sleep(0.05)
+        raise LegacyDaemonRunningError(int(ep["pid"]), ep, str(self.config.state_dir))
+
     async def ping(self, timeout_sec: float = 2.0) -> Optional[dict[str, Any]]:
+        expected_pid: Optional[int] = None
         if IS_WINDOWS:
-            if self._read_win_endpoint() is None:
+            ep = self._read_win_endpoint()
+            if ep is None:
                 return None
+            if ep.get("protocol_version") != WIN_ENDPOINT_PROTOCOL_VERSION:
+                return None
+            expected_pid = int(ep["pid"])
         elif not self.config.socket_path.exists():
             return None
         try:
-            return await self.call("ping", {}, timeout_sec=timeout_sec, auto_start=False)
+            resp = await self.call("ping", {}, timeout_sec=timeout_sec, auto_start=False)
         except PermissionError:
             raise
         except Exception:
             return None
+        if not isinstance(resp, dict) or resp.get("ok") is not True:
+            return None
+        r_pid = resp.get("pid")
+        if isinstance(r_pid, bool) or not isinstance(r_pid, int) or r_pid <= 0:
+            return None
+        if expected_pid is not None and r_pid != expected_pid:
+            return None
+        r_state = resp.get("state_dir")
+        if not isinstance(r_state, str) or not r_state.strip():
+            return None
+        try:
+            if os.path.normcase(canonical_path(r_state)) != os.path.normcase(canonical_path(self.config.state_dir)):
+                return None
+        except Exception:
+            return None
+        return resp
 
     async def ensure_running(self, startup_timeout_sec: float = 8.0) -> None:
         if await self.ping(timeout_sec=1.5) is not None:
             return
+        if IS_WINDOWS:
+            legacy_ep = self._read_win_endpoint()
+            if legacy_ep is not None and legacy_ep.get("protocol_version") != WIN_ENDPOINT_PROTOCOL_VERSION:
+                await self._handle_incompatible_win_endpoint(legacy_ep)
+                if await self.ping(timeout_sec=1.5) is not None:
+                    return
         self.config.ensure_dirs()
         pkg_root = str(Path(__file__).resolve().parent.parent)
         env = os.environ.copy()
@@ -678,15 +928,19 @@ class DaemonClient:
     ) -> dict[str, Any]:
         if auto_start:
             await self.ensure_running()
+        expected_pid = 0
         if IS_WINDOWS:
             ep = self._read_win_endpoint()
             if ep is None:
                 raise RuntimeError(f"Daemon endpoint file missing or invalid: {self.config.daemon_endpoint_path}")
+            if ep.get("protocol_version") != WIN_ENDPOINT_PROTOCOL_VERSION:
+                raise LegacyDaemonRunningError(int(ep["pid"]), ep, str(self.config.state_dir))
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(ep["host"], ep["port"], limit=MAX_IPC_LINE_BYTES),
                 timeout=min(5.0, timeout_sec),
             )
             auth_token = ep["token"]
+            expected_pid = int(ep["pid"])
         else:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(str(self.config.socket_path), limit=MAX_IPC_LINE_BYTES),
@@ -694,10 +948,46 @@ class DaemonClient:
             )
             auth_token = ""
         try:
+            if IS_WINDOWS:
+                hs_timeout = min(AUTH_TIMEOUT_SEC, max(0.5, timeout_sec))
+                c_nonce = secrets.token_hex(16)
+                hello_req = json.dumps({"method": "__hello__", "client_nonce": c_nonce}, ensure_ascii=False) + "\n"
+                writer.write(hello_req.encode("utf-8"))
+                await writer.drain()
+                raw_hello = await asyncio.wait_for(reader.readline(), timeout=hs_timeout)
+                if not raw_hello or len(raw_hello) > MAX_UNAUTH_LINE_BYTES:
+                    raise RuntimeError("Daemon __hello__ handshake failed or closed")
+                hello_obj = _strict_json_loads(raw_hello.decode("utf-8"))
+                if not isinstance(hello_obj, dict) or hello_obj.get("ok") is not True:
+                    raise RuntimeError("Daemon rejected __hello__ handshake")
+                srv_pid = hello_obj.get("pid")
+                s_nonce = hello_obj.get("server_nonce")
+                s_proof = hello_obj.get("server_proof")
+                if (
+                    srv_pid != expected_pid
+                    or not isinstance(s_nonce, str)
+                    or not (16 <= len(s_nonce) <= 128)
+                    or not isinstance(s_proof, str)
+                    or not hmac.compare_digest(
+                        s_proof,
+                        _compute_daemon_server_proof(auth_token, c_nonce, s_nonce, expected_pid),
+                    )
+                ):
+                    raise RuntimeError("Daemon server identity proof mismatch (refusing to send credentials or task)")
+
+                c_proof = _compute_daemon_client_proof(auth_token, c_nonce, s_nonce, expected_pid)
+                auth_req = json.dumps({"method": "__auth__", "client_proof": c_proof}, ensure_ascii=False) + "\n"
+                writer.write(auth_req.encode("utf-8"))
+                await writer.drain()
+                raw_auth = await asyncio.wait_for(reader.readline(), timeout=hs_timeout)
+                if not raw_auth or len(raw_auth) > MAX_UNAUTH_LINE_BYTES:
+                    raise RuntimeError("Daemon __auth__ handshake failed or closed")
+                auth_obj = _strict_json_loads(raw_auth.decode("utf-8"))
+                if not isinstance(auth_obj, dict) or auth_obj.get("ok") is not True:
+                    raise RuntimeError(f"Daemon authentication rejected: {auth_obj}")
+
             wire_params = {} if params is None else params
             msg_obj: dict[str, Any] = {"method": method, "params": wire_params}
-            if IS_WINDOWS:
-                msg_obj["auth_token"] = auth_token
             payload = json.dumps(msg_obj, ensure_ascii=False, allow_nan=False) + "\n"
             writer.write(payload.encode("utf-8"))
             await writer.drain()

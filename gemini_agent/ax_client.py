@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,13 +18,19 @@ from gemini_agent.config import AgentConfig, atomic_write_bytes, ensure_private_
 from gemini_agent.models import ExitCode, RunPolicy
 from gemini_agent.win_compat import (
     IS_WINDOWS,
-    acquire_file_lock,
     detached_popen_kwargs,
+    exclusive_file_lock,
     hidden_popen_kwargs,
     is_pid_alive,
     is_reparse_point_path,
-    release_file_lock,
 )
+
+if IS_WINDOWS:
+    from gemini_agent.win_compat import (
+        restrict_win_file_acl,
+        verify_win_private_path,
+        win_read_private_file_bytes,
+    )
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 NATIVE_DIR = PACKAGE_ROOT / "native"
@@ -100,13 +107,18 @@ def compute_native_source_digest() -> str:
         src_dir, sources = NATIVE_WIN_DIR, CSHARP_SOURCES
     else:
         src_dir, sources = NATIVE_DIR, SWIFT_SOURCES
+    found_count = 0
     for name in sources:
         p = src_dir / name
         if p.is_file():
+            found_count += 1
             h.update(name.encode("utf-8"))
             h.update(b"\x00")
             h.update(p.read_bytes())
             h.update(b"\x00")
+    if found_count != len(sources):
+        missing = [name for name in sources if not (src_dir / name).is_file()]
+        raise FileNotFoundError(f"Missing native helper source files in {src_dir}: {', '.join(missing)}")
     return h.hexdigest()
 
 
@@ -148,6 +160,11 @@ class AXClient:
         if self.config.helper_bin_override is not None:
             return self.config.helper_bin_override
         name = "gemini-agent-uia.exe" if IS_WINDOWS else "gemini-agent-ax"
+        return self.config.state_dir / "bin" / name
+
+    def _versioned_binary_path(self, digest: str) -> Path:
+        short = digest[:16]
+        name = f"gemini-agent-uia-{short}.exe" if IS_WINDOWS else f"gemini-agent-ax-{short}"
         return self.config.state_dir / "bin" / name
 
     def _build_status_path(self) -> Path:
@@ -210,26 +227,112 @@ class AXClient:
                 data["process_alive"] = self._bg_proc.poll() is None
         return data
 
-    def is_binary_ready(self) -> bool:
-        """零副作用快速检查私有 state_dir 下的原生助手二进制是否已就绪且哈希匹配。"""
-        if self.config.helper_bin_override is not None:
-            return self.config.helper_bin_override.is_file()
-        target = self._target_binary_path()
-        if not target.is_file() or target.is_symlink():
+    @staticmethod
+    def _replace_win_executable(bin_dir: Path, bin_path: Path, compiled_bytes: bytes) -> None:
+        """Windows 可执行文件并发安全替换：若旧 .exe 刚退出仍存在短暂映像节映射导致直接覆盖报 WinError 5，
+        先将旧文件原子改名为同目录 .old 暂存名（Windows 允许改名已映射 .exe），再原子发布新受保护文件并顺带清理历史 .old 残留。
+        """
+        for old_rem in bin_dir.glob(f".{bin_path.name}.old.*"):
+            try:
+                if not is_reparse_point_path(old_rem):
+                    old_rem.unlink()
+            except OSError:
+                pass
+
+        last_err: Optional[OSError] = None
+        for attempt in range(5):
+            try:
+                atomic_write_bytes(bin_path, compiled_bytes, mode=0o700, private_parent=True)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                if bin_path.exists() and not is_reparse_point_path(bin_path):
+                    retired = bin_dir / f".{bin_path.name}.old.{os.getpid()}.{time.time_ns()}"
+                    try:
+                        os.replace(str(bin_path), str(retired))
+                        atomic_write_bytes(bin_path, compiled_bytes, mode=0o700, private_parent=True)
+                        try:
+                            retired.unlink()
+                        except OSError:
+                            pass
+                        return
+                    except OSError as exc2:
+                        last_err = exc2
+                time.sleep(0.08 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+
+    @staticmethod
+    def _verify_cached_binary(target: Path, expected_digest: str) -> bool:
+        """严格校验缓存的原生助手及其摘要文件：同一句柄完成独占私有权限与所有者核验、单链接、架构匹配，且源码摘要与二进制自身 SHA-256 双重一致。"""
+        if not target.is_file() or is_reparse_point_path(target):
+            return False
+        df = target.with_suffix(".sha256")
+        if not df.is_file() or is_reparse_point_path(df):
+            return False
+        if IS_WINDOWS:
+            try:
+                target_bytes = win_read_private_file_bytes(target, max_bytes=32 * 1024 * 1024)
+                df_bytes = win_read_private_file_bytes(df, max_bytes=65536)
+            except (PermissionError, ValueError, OSError):
+                return False
+            if not _matches_host_arch(target) or _is_quarantined(target):
+                return False
+            lines = [ln.strip() for ln in df_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            if len(lines) < 2 or lines[0] != expected_digest:
+                return False
+            return lines[1] == hashlib.sha256(target_bytes).hexdigest()
+
+        try:
+            tst = os.lstat(str(target))
+            dst = os.lstat(str(df))
+        except OSError:
+            return False
+        uid = os.getuid()
+        if (
+            not stat.S_ISREG(tst.st_mode)
+            or tst.st_uid != uid
+            or tst.st_nlink != 1
+            or (tst.st_mode & 0o077) != 0
+        ):
+            return False
+        if (
+            not stat.S_ISREG(dst.st_mode)
+            or dst.st_uid != uid
+            or dst.st_nlink != 1
+            or (dst.st_mode & 0o077) != 0
+        ):
             return False
         if not _matches_host_arch(target) or _is_quarantined(target):
             return False
-        df = target.with_suffix(".sha256")
-        if not df.is_file() or df.is_symlink():
-            return False
         try:
-            return df.read_text(encoding="utf-8").strip() == compute_native_source_digest()
+            lines = [ln.strip() for ln in df.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(lines) < 2 or lines[0] != expected_digest:
+                return False
+            actual_bin_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            return lines[1] == actual_bin_sha
         except OSError:
             return False
 
+    def is_invocation_binary_ready(self) -> bool:
+        """零副作用快速检查 invoke() 实际执行的不可变版本化原生助手二进制是否已就绪且通过完整性与权限校验。"""
+        if self.config.helper_bin_override is not None:
+            return self.config.helper_bin_override.is_file() and not is_reparse_point_path(self.config.helper_bin_override)
+        digest = compute_native_source_digest()
+        return self._verify_cached_binary(self._versioned_binary_path(digest), digest)
+
+    def is_binary_ready(self) -> bool:
+        """零副作用快速检查私有 state_dir 下的原生助手二进制（版本化与共享入口）是否均已就绪且源码摘要+二进制哈希+权限均匹配。"""
+        if self.config.helper_bin_override is not None:
+            return self.config.helper_bin_override.is_file() and not is_reparse_point_path(self.config.helper_bin_override)
+        digest = compute_native_source_digest()
+        return self._verify_cached_binary(self._target_binary_path(), digest) and self._verify_cached_binary(
+            self._versioned_binary_path(digest), digest
+        )
+
     def spawn_background_build(self) -> dict[str, Any]:
         """启动受 flock 单实例锁保护的后台编译进程，防止首次冷模块缓存在 55s 工具超时下中断。"""
-        if self.is_binary_ready():
+        if self.is_invocation_binary_ready():
             return {"started": False, "ready": True}
         if not resolve_working_swiftc():
             msg = (
@@ -266,7 +369,7 @@ class AXClient:
             "ax = AXClient(AgentConfig.load()); "
             "\ntry:\n"
             "    ax._write_build_status('building', pid=os.getpid())\n"
-            "    ax.ensure_binary()\n"
+            "    ax.ensure_invocation_binary()\n"
             "except Exception as exc:\n"
             "    ax._write_build_status('failed', reason='compile_failed', error=str(exc), pid=os.getpid())\n"
             "    raise\n"
@@ -282,153 +385,164 @@ class AXClient:
         self._bg_proc = proc
         return {"started": True, "ready": False, "pid": proc.pid}
 
-    def ensure_binary(self) -> Path:
-        if self.config.helper_bin_override is not None:
-            return self.config.helper_bin_override
-
-        expected_digest = compute_native_source_digest()
-
+    def _compile_binaries_for_digest(self, expected_digest: str) -> tuple[Path, Path]:
         def _up_to_date(target: Path) -> bool:
-            if not target.is_file() or is_reparse_point_path(target):
-                return False
-            if not _matches_host_arch(target):
-                return False
-            if _is_quarantined(target):
-                return False
-            df = target.with_suffix(".sha256")
-            if df.is_file() and not is_reparse_point_path(df):
-                try:
-                    return df.read_text(encoding="utf-8").strip() == expected_digest
-                except OSError:
-                    return False
-            return False
+            return self._verify_cached_binary(target, expected_digest)
 
-        # 安全红线：编译缓存与生成的原生二进制一律严格隔离在用户私有 state_dir 内，
-        # 绝不使用公共临时目录，也绝不向已安装的包目录写入可执行文件。
         ensure_private_dir(self.config.state_dir, 0o700)
         bin_dir = self.config.state_dir / "bin"
         ensure_private_dir(bin_dir, 0o700)
         bin_path = bin_dir / ("gemini-agent-uia.exe" if IS_WINDOWS else "gemini-agent-ax")
-        if _up_to_date(bin_path):
-            return bin_path
+        ver_bin_path = self._versioned_binary_path(expected_digest)
+        ver_digest_file = ver_bin_path.with_suffix(".sha256")
+        if _up_to_date(bin_path) and _up_to_date(ver_bin_path):
+            return bin_path, ver_bin_path
 
         digest_file = bin_path.with_suffix(".sha256")
         mod_cache = self.config.state_dir / "swift-module-cache"
 
         ensure_private_dir(self.config.build_lock_path.parent, 0o700)
-        with self.config.build_lock_path.open("a+") as lf:
-            acquire_file_lock(lf)
-            try:
-                if _up_to_date(bin_path):
-                    self._write_build_status("ready")
-                    return bin_path
-                compiler = resolve_working_swiftc()
-                if not compiler:
-                    msg = (
-                        ".NET Framework 4.8 C# compiler (csc.exe) not found."
-                        if IS_WINDOWS
-                        else "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
+        with exclusive_file_lock(self.config.build_lock_path):
+            if _up_to_date(bin_path) and _up_to_date(ver_bin_path):
+                self._write_build_status("ready")
+                return bin_path, ver_bin_path
+            compiler = resolve_working_swiftc()
+            if not compiler:
+                msg = (
+                    ".NET Framework 4.8 C# compiler (csc.exe) not found."
+                    if IS_WINDOWS
+                    else "Xcode Command Line Tools (swiftc) not found. Install it by running: xcode-select --install"
+                )
+                self._write_build_status("failed", reason="missing_swiftc", error=msg)
+                raise RuntimeError(msg)
+            self._write_build_status("building", pid=os.getpid())
+            ensure_private_dir(bin_dir, 0o700)
+            if IS_WINDOWS:
+                fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-uia-raw.", suffix=".exe", dir=str(bin_dir))
+                os.close(fd)
+                tmp_bin = Path(tmp_name)
+                try:
+                    src_files = [str(NATIVE_WIN_DIR / name) for name in CSHARP_SOURCES]
+                    res = subprocess.run(
+                        [
+                            compiler,
+                            "/nologo",
+                            "/optimize+",
+                            "/platform:anycpu",
+                            "/target:exe",
+                            f"/out:{tmp_bin}",
+                            "/reference:System.dll",
+                            "/reference:System.Core.dll",
+                            "/reference:System.Runtime.Serialization.dll",
+                            "/reference:System.Xml.dll",
+                            "/reference:System.Web.Extensions.dll",
+                            *src_files,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=120,
+                        **hidden_popen_kwargs(),
                     )
-                    self._write_build_status("failed", reason="missing_swiftc", error=msg)
-                    raise RuntimeError(msg)
-                self._write_build_status("building", pid=os.getpid())
-                ensure_private_dir(bin_dir, 0o700)
-                if IS_WINDOWS:
-                    fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-uia.", suffix=".exe", dir=str(bin_dir))
-                    os.close(fd)
-                    tmp_bin = Path(tmp_name)
+                    if res.returncode != 0:
+                        detail = (res.stderr or res.stdout).strip()
+                        msg = f"Failed to compile gemini-agent-uia.exe:\n{detail}"
+                        self._write_build_status("failed", reason="compile_failed", error=msg)
+                        raise RuntimeError(msg)
+                    compiled_bytes = tmp_bin.read_bytes()
+                    bin_sha256 = hashlib.sha256(compiled_bytes).hexdigest()
+                    digest_payload = f"{expected_digest}\n{bin_sha256}\n".encode("utf-8")
+                    # 先发布按源码摘要隔离的不可变版本化可执行文件（跨版本并发执行互不覆盖！）
+                    if not _up_to_date(ver_bin_path):
+                        self._replace_win_executable(bin_dir, ver_bin_path, compiled_bytes)
+                        atomic_write_bytes(ver_digest_file, digest_payload, mode=0o600, private_parent=True)
                     try:
-                        src_files = [str(NATIVE_WIN_DIR / name) for name in CSHARP_SOURCES]
-                        res = subprocess.run(
-                            [
-                                compiler,
-                                "/nologo",
-                                "/optimize+",
-                                "/platform:anycpu",
-                                "/target:exe",
-                                f"/out:{tmp_bin}",
-                                "/reference:System.dll",
-                                "/reference:System.Core.dll",
-                                "/reference:System.Runtime.Serialization.dll",
-                                "/reference:System.Xml.dll",
-                                "/reference:System.Web.Extensions.dll",
-                                *src_files,
-                            ],
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=120,
-                            **hidden_popen_kwargs(),
-                        )
-                        if res.returncode != 0:
-                            detail = (res.stderr or res.stdout).strip()
-                            msg = f"Failed to compile gemini-agent-uia.exe:\n{detail}"
-                            self._write_build_status("failed", reason="compile_failed", error=msg)
-                            raise RuntimeError(msg)
-                        os.replace(str(tmp_bin), str(bin_path))
-                        atomic_write_bytes(
-                            digest_file,
-                            (expected_digest + "\n").encode("utf-8"),
-                            mode=0o600,
-                            private_parent=True,
-                        )
-                        self._write_build_status("ready")
-                    finally:
-                        if tmp_bin.exists():
-                            try:
-                                tmp_bin.unlink()
-                            except OSError:
-                                pass
-                else:
-                    ensure_private_dir(mod_cache, 0o700)
-                    fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-ax.", suffix=".tmp", dir=str(bin_dir))
-                    os.close(fd)
-                    tmp_bin = Path(tmp_name)
+                        digest_file.unlink()
+                    except FileNotFoundError:
+                        pass
+                    self._replace_win_executable(bin_dir, bin_path, compiled_bytes)
+                    atomic_write_bytes(digest_file, digest_payload, mode=0o600, private_parent=True)
+                    self._write_build_status("ready")
+                finally:
+                    if tmp_bin.exists():
+                        try:
+                            tmp_bin.unlink()
+                        except OSError:
+                            pass
+            else:
+                ensure_private_dir(mod_cache, 0o700)
+                fd, tmp_name = tempfile.mkstemp(prefix=".gemini-agent-ax.", suffix=".tmp", dir=str(bin_dir))
+                os.close(fd)
+                tmp_bin = Path(tmp_name)
+                try:
+                    src_files = [str(NATIVE_DIR / name) for name in SWIFT_SOURCES]
+                    res = subprocess.run(
+                        [
+                            compiler,
+                            "-O",
+                            "-module-cache-path",
+                            str(mod_cache),
+                            "-framework",
+                            "Cocoa",
+                            "-framework",
+                            "ApplicationServices",
+                            "-lsqlite3",
+                            *src_files,
+                            "-o",
+                            str(tmp_bin),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    if res.returncode != 0:
+                        detail = (res.stderr or res.stdout).strip()
+                        msg = f"Failed to compile gemini-agent-ax:\n{detail}"
+                        self._write_build_status("failed", reason="compile_failed", error=msg)
+                        raise RuntimeError(msg)
+                    os.chmod(tmp_bin, 0o700)
+                    compiled_bytes = tmp_bin.read_bytes()
+                    bin_sha256 = hashlib.sha256(compiled_bytes).hexdigest()
+                    digest_payload = f"{expected_digest}\n{bin_sha256}\n".encode("utf-8")
+                    if not _up_to_date(ver_bin_path):
+                        atomic_write_bytes(ver_bin_path, compiled_bytes, mode=0o700, private_parent=True)
+                        atomic_write_bytes(ver_digest_file, digest_payload, mode=0o600, private_parent=True)
                     try:
-                        src_files = [str(NATIVE_DIR / name) for name in SWIFT_SOURCES]
-                        res = subprocess.run(
-                            [
-                                compiler,
-                                "-O",
-                                "-module-cache-path",
-                                str(mod_cache),
-                                "-framework",
-                                "Cocoa",
-                                "-framework",
-                                "ApplicationServices",
-                                "-lsqlite3",
-                                *src_files,
-                                "-o",
-                                str(tmp_bin),
-                            ],
-                            capture_output=True,
-                            text=True,
-                            timeout=300,
-                        )
-                        if res.returncode != 0:
-                            detail = (res.stderr or res.stdout).strip()
-                            msg = f"Failed to compile gemini-agent-ax:\n{detail}"
-                            self._write_build_status("failed", reason="compile_failed", error=msg)
-                            raise RuntimeError(msg)
-                        os.chmod(tmp_bin, 0o700)
-                        os.replace(str(tmp_bin), str(bin_path))
-                        atomic_write_bytes(
-                            digest_file,
-                            (expected_digest + "\n").encode("utf-8"),
-                            mode=0o600,
-                            private_parent=True,
-                        )
-                        self._write_build_status("ready")
-                    finally:
-                        if tmp_bin.exists():
-                            try:
-                                tmp_bin.unlink()
-                            except OSError:
-                                pass
-            finally:
-                release_file_lock(lf)
+                        digest_file.unlink()
+                    except FileNotFoundError:
+                        pass
+                    os.replace(str(tmp_bin), str(bin_path))
+                    atomic_write_bytes(digest_file, digest_payload, mode=0o600, private_parent=True)
+                    self._write_build_status("ready")
+                finally:
+                    if tmp_bin.exists():
+                        try:
+                            tmp_bin.unlink()
+                        except OSError:
+                            pass
+        return bin_path, ver_bin_path
+
+    def ensure_binary(self) -> Path:
+        if self.config.helper_bin_override is not None:
+            return self.config.helper_bin_override
+
+        expected_digest = compute_native_source_digest()
+        bin_path, _ver_bin_path = self._compile_binaries_for_digest(expected_digest)
         return bin_path
+
+    def ensure_invocation_binary(self) -> Path:
+        """单次计算源码摘要并严格返回已通过哈希与私有权限校验的不可变版本化可执行文件路径（绝不二次计算摘要或回退共享路径）。"""
+        if self.config.helper_bin_override is not None:
+            return self.config.helper_bin_override
+        expected_digest = compute_native_source_digest()
+        ver_bin_path = self._versioned_binary_path(expected_digest)
+        if self._verify_cached_binary(ver_bin_path, expected_digest):
+            return ver_bin_path
+        _bin_path, built_ver = self._compile_binaries_for_digest(expected_digest)
+        if not self._verify_cached_binary(built_ver, expected_digest):
+            raise RuntimeError(f"Versioned native helper failed integrity verification after build: {built_ver}")
+        return built_ver
 
     def invoke(
         self,
@@ -438,7 +552,7 @@ class AXClient:
         env_extra: Optional[dict[str, str]] = None,
     ) -> tuple[int, dict[str, Any]]:
         try:
-            binary = self.ensure_binary()
+            binary = self.ensure_invocation_binary()
         except Exception as exc:
             return int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR), {
                 "ok": False,
@@ -611,7 +725,32 @@ class AXClient:
             args.extend(["--expected-account", expected_account])
         if retry_rename:
             args.append("--retry-rename")
-        return self.invoke(args, timeout_sec=90.0 if retry_rename else 60.0)
+        prog_file: Optional[Path] = None
+        if IS_WINDOWS:
+            ensure_private_dir(self.config.state_dir, 0o700)
+            prog_file = self.config.state_dir / f".prepare-slot-{os.getpid()}-{time.time_ns()}.json"
+            args.extend(["--progress-file", str(prog_file)])
+        try:
+            rc, data = self.invoke(args, timeout_sec=105.0 if retry_rename else 85.0)
+            if IS_WINDOWS and prog_file is not None and not data.get("conv_id") and prog_file.is_file():
+                try:
+                    raw_prog = win_read_private_file_bytes(prog_file, max_bytes=65536)
+                    prog_obj = json.loads(raw_prog.decode("utf-8"))
+                    if isinstance(prog_obj, dict):
+                        data = dict(data)
+                        if prog_obj.get("conv_id") and not data.get("conv_id"):
+                            data["conv_id"] = prog_obj["conv_id"]
+                        if prog_obj.get("candidate_conv_ids") and not data.get("candidate_conv_ids"):
+                            data["candidate_conv_ids"] = prog_obj["candidate_conv_ids"]
+                except Exception:
+                    pass
+            return rc, data
+        finally:
+            if prog_file is not None:
+                try:
+                    prog_file.unlink()
+                except OSError:
+                    pass
 
     def rename_slot(
         self,

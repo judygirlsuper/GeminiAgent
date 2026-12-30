@@ -256,14 +256,24 @@ def safe_read_regular_file(
     require_single_link: bool = True,
     expected_root_dev_ino: Optional[tuple[int, int]] = None,
     expected_chain_dev_inos: Optional[tuple[tuple[int, int], ...]] = None,
+    require_private: bool = False,
 ) -> bytes:
-    """逐级防软链接/Junction 原子校验 + 普通文件与硬链接数校验的安全读取。"""
+    """逐级防软链接/Junction 原子校验 + 普通文件与硬链接数校验（可选强制私有 DACL 核验）的安全读取。"""
     if IS_WINDOWS:
         if is_reparse_point_path(root_dir):
             raise UnsafePathError(f"拒绝使用符号链接或 Junction 作为信任根目录：{root_dir}")
         stop_real, rel_parts = _relative_parts_under(path, root_dir)
         if not rel_parts:
             raise UnsafePathError(f"目标路径不是根目录下的文件：{path}")
+        priv_idx: Optional[int] = None
+        if require_private:
+            # 当调用方以授权挂载根目录（mount_root）为锚点读取 .gemini-agent-ipc/... 时，
+            # 允许第 0 层挂载根目录本身为普通共享项目目录，从第 1 层 .gemini-agent-ipc 起强制核验私有 DACL；
+            # 当调用方直接以 .gemini-agent-ipc 或 snapshots_root 为锚点时，从第 0 层起全程强制核验私有 DACL。
+            if stop_real.name != IPC_ROOT_NAME and rel_parts[0] == IPC_ROOT_NAME:
+                priv_idx = 1
+            else:
+                priv_idx = 0
         try:
             return win_safe_read_regular_file(
                 path,
@@ -274,6 +284,8 @@ def safe_read_regular_file(
                 require_single_link=require_single_link,
                 expected_root_dev_ino=expected_root_dev_ino,
                 expected_chain_dev_inos=expected_chain_dev_inos,
+                private_from_idx=priv_idx,
+                require_private_file=require_private,
             )
         except UnsafePathError:
             raise
@@ -403,9 +415,10 @@ def prepare_ipc_bundle(
                 (IPC_ROOT_NAME, task_id, attempt_id),
                 create_missing=True,
                 expected_root_dev_ino=mount_dev_ino,
+                private_from_idx=1,
             ) as (pinned_attempt_dir, chain_dev_inos):
-                win_atomic_write_in_pinned_dir(pinned_attempt_dir, "brief.md", brief_text.encode("utf-8"), restrict_acl=False)
-                win_atomic_write_in_pinned_dir(pinned_attempt_dir, "request.json", req_bytes, restrict_acl=False)
+                win_atomic_write_in_pinned_dir(pinned_attempt_dir, "brief.md", brief_text.encode("utf-8"), restrict_acl=True)
+                win_atomic_write_in_pinned_dir(pinned_attempt_dir, "request.json", req_bytes, restrict_acl=True)
         except UnsafePathError:
             raise
         except Exception as exc:
@@ -582,6 +595,7 @@ def check_result_delivered(
             max_bytes=max_bytes,
             expected_root_dev_ino=expected_root_dev_ino,
             expected_chain_dev_inos=expected_chain_dev_inos,
+            require_private=True,
         )
     except UnsafePathError as exc:
         return False, f"unsafe_result_file: {exc}", ""
@@ -741,13 +755,13 @@ def read_immutable_snapshot_page(
             "truncated": False,
             "next_offset_chars": None,
         }
-    raw = safe_read_regular_file(snapshot_path, root_dir=root_dir, max_bytes=eff_max_bytes)
+    raw = safe_read_regular_file(snapshot_path, root_dir=root_dir, max_bytes=eff_max_bytes, require_private=True)
     actual_sha = hashlib.sha256(raw).hexdigest()
 
     receipt_path = snapshot_path.parent / "receipt.json"
     if not receipt_path.exists() and not receipt_path.is_symlink():
         raise UnsafePathError(f"不可变快照缺少完整性收据 receipt.json：{receipt_path}")
-    receipt_raw = safe_read_regular_file(receipt_path, root_dir=root_dir, max_bytes=1024 * 1024)
+    receipt_raw = safe_read_regular_file(receipt_path, root_dir=root_dir, max_bytes=1024 * 1024, require_private=True)
     try:
         receipt = json.loads(receipt_raw.decode("utf-8"))
     except Exception as exc:

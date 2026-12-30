@@ -2,9 +2,11 @@
 
 **[English](README.md) | [简体中文](README.zh-CN.md)**
 
-将 macOS 原生 `/Applications/Gemini.app`（任务模式）封装为 **严格零弹窗（`strict-background`）、独立本地守护进程托管、SQLite WAL 状态中枢、可选 Git Worktree 写隔离与异步并发 MCP Server** 的个人后台子代理引擎，可供 Antigravity、Claude Code、Codex、Cursor 等本机 AI 宿主直接调用。
+将 **macOS** 原生 `/Applications/Gemini.app` 或 **Windows 11** 版 `Gemini.exe` 桌面客户端（任务模式）封装为 **严格零弹窗（`strict-background`）、独立本地守护进程托管、SQLite WAL 状态中枢、可选 Git Worktree 写隔离与异步并发 MCP Server** 的个人后台子代理引擎，可供 Antigravity、Claude Code、Codex、Cursor 等本机 AI 宿主直接调用。
 
-> **定位声明**：本项目仅供个人在自有 macOS 设备上合规辅助开发使用；零第三方 Python 依赖（兼容 macOS 自带 Python 3.9+），**不抓包、不反代、不读取或修改 `Gemini.app` 认证凭据与加密消息正文、绝不写入 `Gemini.app` 私有数据库**。程序仅对 3 个本地 `Gemini.app` 元数据文件做**只读**查询（已授权文件夹书签、当前账号别名、以及建槽消歧时的会话创建时间，详见第五节第 4 条）。
+> **平台支持**：**macOS**（`Gemini.app`，Swift Accessibility 助手）与 **Windows 11 24H2+**（`Gemini.exe`，原生 C# COM UI Automation 助手）。运行时自动识别系统平台；Windows 详情见第二节 2b。
+>
+> **定位声明**：本项目仅供个人在自有 macOS 或 Windows 设备上合规辅助开发使用；零第三方 Python 依赖（macOS 自带 Python 3.9+ 或 Windows Python 3.9+），**不抓包、不反代、不读取或修改 `Gemini.app` 认证凭据与加密消息正文、绝不写入 `Gemini.app` 私有数据库**。程序仅对 3 个本地 `Gemini.app` 元数据文件做**只读**查询（已授权文件夹书签、当前账号别名、以及建槽消歧时的会话创建时间，详见第五节第 4 条）。
 
 ---
 
@@ -14,7 +16,7 @@
    - 常规派发路径严禁自动启动/激活/置顶 `Gemini.app`、严禁打开文件夹菜单或 `NSOpenPanel`、严禁自动展开被折叠的侧边栏、严禁后台强杀应用、严禁覆盖输入框已有草稿。
    - 项目专属槽位的首次创建仅通过显式维护命令 `prepare-pool` 执行。
 2. **独立本地守护进程（Supervisor Daemon）+ 异步并发 MCP**
-   - 通过私有状态目录内的 Unix Domain Socket（`daemon.sock`，权限 `0600`）对外服务，单进程串行化 AX 原生操作，彻底规避多进程 `flock` 竞态与信号自锁。
+   - 通过私有状态目录内的 Unix Domain Socket（`daemon.sock`，权限 `0600`；Windows 为 `127.0.0.1` 回环端点 + Bearer Token）对外服务，单进程串行化 AX / UIA 原生操作，彻底规避多进程 `flock` 竞态与信号自锁。
    - 宿主（Antigravity / Claude Code / Codex / Cursor）断连、重启或 `--resume` 时，后台在途任务仍由守护进程托管收口；`setup-agent` 按宿主注入稳定 `GEMINI_AGENT_CALLER_ID`（如 `mcp_antigravity` / `mcp_claude`），跨宿主严格隔离且同宿主跨重启可读回历史快照。
    - MCP 提供 9 个工具：`submit`、`submit_followup`、`get_task`、`get_result`、`cancel`、`capabilities`，以及兼容同步接口 `dispatch`、`followup`、`status`。
 3. **默认全人工确认 + 私有状态目录白名单**
@@ -32,8 +34,8 @@
 ## 二、环境要求与配置步骤
 
 ### 1. 前置要求
-- **系统**：macOS（已安装 Xcode Command Line Tools，具备 `swiftc` 与 `python3` ≥ 3.9）
-- **客户端**：已安装并登录 `/Applications/Gemini.app`（支持任务模式与本地文件夹关联）
+- **macOS**：已安装 Xcode Command Line Tools（具备 `swiftc` 与 `python3` ≥ 3.9），并已安装登录 `/Applications/Gemini.app`（支持任务模式与本地文件夹关联）
+- **Windows 11（24H2+）**：Python ≥ 3.9 与系统自带 `.NET Framework 4.8` `csc.exe`（无需额外安装），并已安装登录官方 Gemini 桌面端 `%LOCALAPPDATA%\Google\Gemini\Gemini.exe`（支持任务模式与本地文件夹关联），详见 2b 小节
 
 ### 2. 编译原生 Swift AX 助手并自检
 ```bash
@@ -50,7 +52,7 @@ Windows 版基于官方 `%LOCALAPPDATA%\Google\Gemini\Gemini.exe`（Electron + `
 - **状态与 IPC 安全**：`%LOCALAPPDATA%\gemini-agent\state` 使用当前用户独占 NTFS Protected DACL；守护进程采用 `127.0.0.1` 随机端口 + 256-bit Bearer Token 鉴权与 `LockFileEx` 单实例锁；外置 IPC 与 Worktree 通过 Win32 句柄钉住与 Reparse Point 校验同时拦截符号链接与 NTFS Junction。
 - **只读本地元数据**：`%LOCALAPPDATA%\Gemini\connected_folders.json`（挂载目录与 `byChat` 消歧）、`%LOCALAPPDATA%\Google\Gemini\Config\account_config`（protobuf field 4 活跃账号别名）、`%LOCALAPPDATA%\Google\Gemini\logs\gemini.log`（`[turn_lifecycle]` 回合完成唤醒信号）。
 - **并发与窗口约束**：Windows 默认 `max_concurrent_tasks = 1`（基于 `RootWebArea` URL 锁定当前活跃会话，避免单窗口频繁切会话抖动）。使用时保持 Gemini 主窗口未最小化、未隐藏到托盘（可被其他窗口挡在后台）且左侧栏展开。
-- **Job Object 托管环境提示**：stdio MCP 宿主在会话期内常驻，会自动保持子守护进程存活；若在每次命令退出即清理子进程的 CI/Agent 终端（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）中从命令行单次调用，请使用 `gemini-agent run ...`（单进程同步等待）或先将 `gemini-agent daemon run` 作为持久后台服务运行后再调用异步 `submit`。
+- **Job Object 托管环境提示**：stdio MCP 宿主在会话期内常驻，会自动保持子守护进程存活；若在每次命令退出即清理子进程的 CI/Agent 终端（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）中单次调用 CLI，`gemini-agent run ...` 仍通过本地守护进程提交托管，但会在任务结束前保持当前 CLI 进程（及所属 Job）存活以完成同步等待（注意：若中途中断或被宿主提前终止，所属 Job 内的子守护进程也会随之结束，下次启动时将自动隔离中断槽位）。若需跨多次独立命令异步执行 `submit` / `status` / `result`，请先在脱离单次命令 Job 的持久会话/服务中运行 `gemini-agent daemon run`。
 
 ```powershell
 # 编译并自检 Windows 原生 UIA 助手
@@ -61,7 +63,7 @@ python -m gemini_agent.cli doctor --json
 python -m gemini_agent.cli setup-agent --agent antigravity --dry-run --json
 ```
 
-### 3. 配置 macOS 辅助功能权限与目录授权
+### 3. 配置 macOS 辅助功能权限与目录授权（仅 macOS；Windows 无需额外授权，只需保持 `Gemini.exe` 与宿主同一权限级别运行，并在 Gemini 设置 → 任务中关联项目文件夹）
 1. **在 `Gemini.app` 中授权工作目录**：
    - 打开 `Gemini.app`，将你的项目根目录（推荐授权公共工作父目录如 `~/Projects`，后续子项目可免重复授权）加入已关联文件夹列表；
    - 保持 `Gemini.app` 主窗口处于后台打开且侧边栏可见。
@@ -115,7 +117,7 @@ magpie library project plugin on . gemini-agent
 > **方式 A 与方式 B 核心区别（Claude Code 用户必看）**：
 > - **方式 A（`tools` 插件）**：精简轻量，暴露 9 个适配 55s 超时的工具（`submit` / `submit_followup` / `get_task` 均支持 `wait_seconds` 0..30s 短等待直返结果与优雅降级异步；`manage_pool` 支持零终端查看槽位、解除隔离与重置熔断器），**不含** `gemini-app-subagent` Skill 与 `gemini-worker` 子代理，且**绝不会调用** `gemini_agent/setup_agent.py`（该脚本仅限手动命令行 `setup-agent` 使用）；同时需在「系统设置 -> 隐私与安全性 -> 辅助功能」中为 **`Magpie.app`** 勾选辅助功能权限。
 > - **30 秒首次验证三步法（方式 A）**：① 调用 `capabilities`，按 `next_steps` 为 `Magpie.app` 开启辅助功能权限并保持 `Gemini.app` 左侧边栏展开；② 在 `Gemini.app` 中关联一次工作区父目录（如 `~/Projects`）；③ 让 AI 调用 `submit(..., wait_seconds=25)` 跑一次只读验证。
-> - **方式 B（Library 插件）**：完整包含 stdio MCP + Skill + `gemini-worker`（含同步 `dispatch` / `followup`），日常生产力最全。
+> - **方式 B（Library 插件）**：完整包含 stdio MCP + Skill + `gemini-worker`（含同步 `dispatch` / `followup`），日常生产力最全。其 `.mcp.json` 使用跨平台 `node scripts/mcp_entry.mjs` 启动器（需 Node.js 18+，零 npm 依赖；同时保留 `scripts/mcp_entry.cmd` 与 `scripts/mcp_entry.sh` 供原生 `cmd.exe` / POSIX / Git Bash / WSL 使用，CLI `setup-agent` 则直接注册 Python，不依赖 Node.js）。
 
 在 Magpie 桌面端界面中，方式 A 可直接从 **Plugins › Discover › Unofficial, on GitHub** 搜索 `GeminiAgent` 安装；方式 B 可进入 **Library › Claude plugins** 粘贴 `judygirlsuper/GeminiAgent` 一键安装并拉取更新。
 
@@ -245,11 +247,12 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
 请在使用前充分了解以下风险与系统边界：
 
 1. **账号风控与服务条款风险**
-   - 本项目通过 macOS Accessibility API 驱动本机官方 `Gemini.app` 客户端。请仅用于**个人低频、合规的日常开发辅助**，严禁调高并发或关闭限流去进行高频刷量、自动化轮询多账号或商业转售，否则可能触发平台限流或账号风控。
+   - 本项目通过 macOS Accessibility API（Windows 为 UI Automation）驱动本机官方 `Gemini.app` / `Gemini.exe` 客户端。请仅用于**个人低频、合规的日常开发辅助**，严禁调高并发或关闭限流去进行高频刷量、自动化轮询多账号或商业转售，否则可能触发平台限流或账号风控。
    - **不支持通过 MCP 自动切换账号**：系统刻意只做只读账号识别与漂移拦截（`code: 20`）；如需换号，请在无在途任务时手动在 `Gemini.app` 中切号，并为新账号执行一次 `prepare-pool`。
    - **默认沿用客户端当前选中模型**：当前未开放 MCP `model` 参数切换，如需更改模型请在 `Gemini.app` 界面手动选择。
 2. **`Gemini.app` 客户端升级导致 UI 失效风险**
-   - 本项目依赖 macOS `Gemini.app` 的 SwiftUI Accessibility 树结构（已在 `Gemini.app` v1.153 实机验证）。当 `Gemini.app` 发生大版本界面改版时，部分 AX 控件定位可能失效并触发 fail-closed 保护性报错，届时需同步更新 `native/` 下的定位逻辑。
+   - 本项目依赖 macOS `Gemini.app` 的 SwiftUI Accessibility 树结构（已在 `Gemini.app` v1.153 实机验证），以及 Windows `Gemini.exe` 的 Electron UIA 树（`native_win/`）。客户端发生大版本界面改版时，控件定位可能失效并触发 fail-closed 保护性报错，届时需同步更新 `native/` 或 `native_win/` 下的定位逻辑。
+   - Windows 版较新，目前通过离线自检与独立代码审查验证，真实界面表现取决于所装 `Gemini.exe` 版本，欢迎反馈问题。
 3. **Git Worktree 不是安全沙箱**
    - `--isolation worktree` 仅用于隔离**并发文件写冲突**，方便导出干净补丁和随时丢弃；由于 `Gemini.app` 对整个已授权父目录拥有访问权限，Worktree **不能**替代操作系统级文件隔离。
    - 切勿在默认配置下放行写/执行类工具的自动确认；执行写任务或不可信仓库审计时，务必保持默认 `manual` 人工确认模式。
