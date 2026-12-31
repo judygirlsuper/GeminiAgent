@@ -235,6 +235,7 @@ def build_capabilities_checklist(
     acct_ok = acct_state in {"resolved", "single_account_verified"}
     circuit_open = bool(gs.get("circuit_open", False))
 
+    app_label = "Gemini" if sys.platform == "win32" else "Gemini.app"
     next_steps: list[str] = []
 
     if not swiftc_ok:
@@ -283,21 +284,24 @@ def build_capabilities_checklist(
     else:
         gemini_status = "unknown"
 
-    if sidebar_vis is True:
+    if gemini_status != "ok":
+        sidebar_status = "unknown"
+    elif sidebar_vis is True:
         sidebar_status = "ok"
     elif sidebar_vis is False:
         sidebar_status = "collapsed"
-        next_steps.append("Expand the left sidebar in Gemini.app (strict-background mode never auto-expands UI).")
+        next_steps.append(f"Expand the left sidebar in {app_label} (strict-background mode never auto-expands UI).")
     else:
         sidebar_status = "unknown"
 
     if not acct_ok and trusted is True:
-        next_steps.append("Sign in to a single active account in Gemini.app (or set GEMINI_AGENT_USER_ALIAS if multiple accounts exist).")
+        next_steps.append(f"Sign in to a single active account in {app_label} (or set GEMINI_AGENT_USER_ALIAS if multiple accounts exist).")
 
     connected_folders = ax_info.get("connected_folders")
     connected_count: Optional[int] = len(connected_folders) if isinstance(connected_folders, list) else None
     if trusted is True and acct_ok and connected_count == 0:
-        next_steps.append("Connect at least one workspace parent folder (e.g. ~/Projects) in Gemini.app before calling submit.")
+        folder_example = "D:\\Projects" if sys.platform == "win32" else "~/Projects"
+        next_steps.append(f"Connect at least one workspace parent folder (e.g. {folder_example}) in {app_label} before calling submit.")
 
     if circuit_open:
         next_steps.append("Safety circuit breaker is open. Inspect recent errors and call manage_pool(action='reset_circuit') to reset it.")
@@ -331,22 +335,22 @@ def build_capabilities_checklist(
     if ready and slots_total == 0:
         if auto_prepare_slot:
             next_steps.append(
-                "Environment is ready (autoPrepareSlot=true). Authorize your project folder in Gemini.app, then call submit(dir, brief_text, wait_seconds=25)."
+                f"Environment is ready (autoPrepareSlot=true). Authorize your project folder in {app_label}, then call submit(dir, brief_text, wait_seconds=25)."
             )
         elif allow_prepare_pool:
             next_steps.append(
-                "Environment is ready. Authorize your project folder in Gemini.app, call prepare_pool(dir) once, then call submit(dir, brief_text, wait_seconds=25)."
+                f"Environment is ready. Authorize your project folder in {app_label}, call prepare_pool(dir) once, then call submit(dir, brief_text, wait_seconds=25)."
             )
         else:
             next_steps.append(
-                "Environment is ready, but no slots exist yet. Authorize your project folder in Gemini.app, enable allowPreparePool=true (or autoPrepareSlot=true) in Magpie plugin options, or run prepare-pool via CLI."
+                f"Environment is ready, but no slots exist yet. Authorize your project folder in {app_label}, enable allowPreparePool=true (or autoPrepareSlot=true) in Magpie plugin options, or run prepare-pool via CLI."
             )
     elif ready and slots_total > 0 and usable_slots == 0 and quarantined_count == 0:
         next_steps.append(
             "All existing slots have reached their turn limit and retired. Enable allowPreparePool=true (or autoPrepareSlot=true) and call prepare_pool(dir) to initialize a fresh slot."
         )
     elif ready and not next_steps:
-        next_steps.append("Environment is ready. Call submit(dir, brief_text, wait_seconds=25) to run a background task in Gemini.app.")
+        next_steps.append(f"Environment is ready. Call submit(dir, brief_text, wait_seconds=25) to run a background task in {app_label}.")
 
     checks: dict[str, Any] = {
         "sqlite": "ok" if sql_info.get("ok", True) else "error",

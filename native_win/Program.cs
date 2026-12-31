@@ -187,6 +187,57 @@ namespace GeminiAgentUia
             if (ctxMulti.state != AccountStateNames.AmbiguousOrMissing)
                 failures.Add("connected_folders_multi_must_refuse");
 
+            string tmpAcctDir = Path.Combine(Path.GetTempPath(), "ga_acct_selftest_" + Guid.NewGuid().ToString("N"));
+            string prevEnvAcct = Environment.GetEnvironmentVariable("GEMINI_AGENT_ACCOUNT_CONFIG");
+            string prevEnvJson = Environment.GetEnvironmentVariable("GEMINI_AGENT_CONNECTED_FOLDERS_JSON");
+            string prevEnvAlias = Environment.GetEnvironmentVariable("GEMINI_AGENT_USER_ALIAS");
+            try
+            {
+                Directory.CreateDirectory(tmpAcctDir);
+                string tmpJsonPath = Path.Combine(tmpAcctDir, "connected_folders.json");
+                string tmpCfgPath = Path.Combine(tmpAcctDir, "account_config");
+                File.WriteAllText(tmpJsonPath, singleJson, new UTF8Encoding(false));
+                Environment.SetEnvironmentVariable("GEMINI_AGENT_USER_ALIAS", "");
+                Environment.SetEnvironmentVariable("GEMINI_AGENT_CONNECTED_FOLDERS_JSON", tmpJsonPath);
+
+                // (a) Missing account_config + single-account JSON -> single_account_verified
+                Environment.SetEnvironmentVariable("GEMINI_AGENT_ACCOUNT_CONFIG", tmpCfgPath);
+                AccountFolderContext ctxMissingCfg = AccountAndFolders.ResolveAccountAndConnectedFolders();
+                if (ctxMissingCfg.state != AccountStateNames.SingleAccountVerified || ctxMissingCfg.alias != "user1")
+                    failures.Add("missing_account_config_single_account_verified");
+
+                // (b) Malformed/empty account_config + single-account JSON -> ambiguous_or_missing (fail-closed)
+                File.WriteAllBytes(tmpCfgPath, new byte[0]);
+                AccountFolderContext ctxEmptyCfg = AccountAndFolders.ResolveAccountAndConnectedFolders();
+                if (ctxEmptyCfg.state != AccountStateNames.AmbiguousOrMissing)
+                    failures.Add("empty_account_config_must_fail_closed");
+                File.WriteAllBytes(tmpCfgPath, new byte[] { 0xFF, 0xFF, 0xFF });
+                AccountFolderContext ctxBadCfg = AccountAndFolders.ResolveAccountAndConnectedFolders();
+                if (ctxBadCfg.state != AccountStateNames.AmbiguousOrMissing)
+                    failures.Add("malformed_account_config_must_fail_closed");
+
+                // (c) Valid protobuf field-4 account_config + single-account JSON -> resolved user1
+                File.WriteAllBytes(tmpCfgPath, new byte[] { 0x22, 0x05, (byte)'u', (byte)'s', (byte)'e', (byte)'r', (byte)'1' });
+                AccountFolderContext ctxGoodCfg = AccountAndFolders.ResolveAccountAndConnectedFolders();
+                if (ctxGoodCfg.state != AccountStateNames.Resolved || ctxGoodCfg.alias != "user1")
+                    failures.Add("valid_account_config_resolved");
+            }
+            catch
+            {
+                failures.Add("account_config_selftest_exception");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("GEMINI_AGENT_ACCOUNT_CONFIG", prevEnvAcct);
+                Environment.SetEnvironmentVariable("GEMINI_AGENT_CONNECTED_FOLDERS_JSON", prevEnvJson);
+                Environment.SetEnvironmentVariable("GEMINI_AGENT_USER_ALIAS", prevEnvAlias);
+                try
+                {
+                    if (Directory.Exists(tmpAcctDir)) Directory.Delete(tmpAcctDir, true);
+                }
+                catch { }
+            }
+
             // 4. Conversation ID & strict Gemini URL origin checks (H8)
             if (GeminiUISelectors.ExtractConversationIdFromUrl("https://gemini.google.com/app/0123456789abcdef") != "c_0123456789abcdef")
                 failures.Add("extract_conv_id_url");
@@ -455,15 +506,10 @@ namespace GeminiAgentUia
                     {
                         hasSidebar = WindowAndSidebar.IsSidebarVisible(uia.ControlViewWalker, mainDoc);
                     }
-                    else
-                    {
-                        hasSidebar = false;
-                    }
                 }
                 else if (wlr.running)
                 {
                     hasWindow = false;
-                    hasSidebar = false;
                 }
 
                 bool ok = trusted && installed && acct.state != AccountStateNames.AmbiguousOrMissing;

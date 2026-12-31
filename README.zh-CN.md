@@ -263,7 +263,8 @@ python3 -m gemini_agent.cli policy get --project ~/Projects/my-app --json
      - `~/Library/Caches/com.google.GeminiMacOS/Gemini/<account>/ChatInfo2.store`（仅在 `prepare-pool` 建槽出现多个候选会话时，先复制到 `0700` 临时私密目录再只读查询会话创建时间，用于排除历史会话干扰）
    - 所有实际派发的任务都会在 `Gemini.app` 对应的专属槽位会话中留下短指针指令、工具调用卡片和模型回复记录。
    - **严禁**在 `brief_text`、任务书或提示词中包含 API Key、密码、私钥、Token 或机密业务凭据。
-   - 私有状态目录（`~/Library/Application Support/gemini-agent/state`）会持久化任务元数据、编译后的原生助手、`swiftc` 模块缓存与不可变结果快照（权限 `0700`/`0600`），请妥善保护本机磁盘与用户账户安全。
+   - Windows 上的只读文件见 2b 小节（`connected_folders.json`、`account_config`、`gemini.log`），绝不读取认证、keystore 与 Cookies 文件。
+   - 私有状态目录（macOS：`~/Library/Application Support/gemini-agent/state`，权限 `0700`/`0600`；Windows：`%LOCALAPPDATA%\gemini-agent\state`，仅当前用户可访问的 NTFS Protected DACL）会持久化任务元数据、编译后的原生助手、模块缓存与不可变结果快照，请妥善保护本机磁盘与用户账户安全。
 5. **异常隔离态（`quarantined`）处置原则**
    - 当任务出现 `submission_unknown`、`pendingSend` 或取消后无法确认停止时，系统会自动隔离对应槽位以防重复执行或覆盖上下文。
    - 请先打开 `Gemini.app` 肉眼确认该会话确实已经完全停止且无异常草稿，再执行 `pool-reset-quarantine` 手动解除隔离。

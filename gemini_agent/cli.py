@@ -281,7 +281,12 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--caller-id", default=argparse.SUPPRESS, help="显式调用者身份（跨调用者隔离）")
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 格式输出")
 
-    p = argparse.ArgumentParser(prog="gemini-agent", description="Strict-background macOS Gemini.app subagent engine")
+    cli_desc = (
+        "Strict-background Gemini desktop subagent engine"
+        if sys.platform == "win32"
+        else "Strict-background macOS Gemini.app subagent engine"
+    )
+    p = argparse.ArgumentParser(prog="gemini-agent", description=cli_desc)
     p.add_argument("--version", action="version", version=f"gemini-agent {__version__}")
     p.add_argument("--state-dir", default="", help="覆盖默认私有状态目录")
     p.add_argument("--caller-id", default="", help="显式调用者身份（跨调用者隔离）")
@@ -323,7 +328,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prep.add_argument("--name", default="", help="自定义侧边栏会话名称（留空则自动命名为 [GA-XX] <项目名> 或 [GA] <项目名>）")
     sp_prep.add_argument("--host", default="", help="显式指定宿主前缀别名（cc/agy/cx/gb/km/kw/claude/antigravity/codex/grok/kimi-code/kimi-work，留空时按 --caller-id / GEMINI_AGENT_CALLER_ID 自动推导）")
 
-    sp_ren = sub.add_parser("rename-slot", parents=[common], help="显式维护命令：重命名指定槽位在 Gemini.app 侧边栏中的显示名称")
+    app_label = "Gemini" if sys.platform == "win32" else "Gemini.app"
+    sp_ren = sub.add_parser("rename-slot", parents=[common], help=f"显式维护命令：重命名指定槽位在 {app_label} 侧边栏中的显示名称")
     sp_ren.add_argument("--conv-id", required=True, help="目标槽位会话 ID（如 sidebar.conversation.c_...）")
     sp_ren.add_argument("--name", required=True, help="新的侧边栏显示名称（如 [GA] MyProject）")
     sp_ren.add_argument("--account", default="", help="槽位所属账号别名（留空则自动使用当前活跃账号）")

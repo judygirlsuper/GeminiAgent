@@ -48,7 +48,7 @@ class TestAuditRegressionsSync(unittest.TestCase):
     """覆盖配置权限、IPC/Worktree 防丢与防逃逸、SQLite 状态机、观测器与原生策略拦截。"""
 
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ga-audit-sync-", dir="/tmp"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="ga-audit-sync-", dir=("/tmp" if sys.platform == "darwin" else None)))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -319,7 +319,7 @@ class TestAuditRegressionsAsync(unittest.IsolatedAsyncioTestCase):
     """覆盖 Python 3.9 真实入口、单实例锁、并发护栏、send 超时隔离、收尾异常、TOCTOU、MCP 断连/非法 id、CLI 退出码。"""
 
     async def asyncSetUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ga-audit-a-", dir="/tmp"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="ga-audit-a-", dir=("/tmp" if sys.platform == "darwin" else None)))
         self.mount = self.tmp / "mount"
         self.proj = self.mount / "proj"
         self.state_dir = self.tmp / "state"

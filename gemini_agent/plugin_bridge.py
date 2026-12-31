@@ -26,6 +26,8 @@ ASYNC_BRIDGE_MCP_TOOLS = frozenset(
 SUPPORTED_BRIDGE_TOOLS = frozenset(ASYNC_BRIDGE_MCP_TOOLS | {"prepare_pool", "manage_pool"})
 MANAGE_POOL_ACTIONS = frozenset({"list", "unquarantine", "reset_circuit", "rename_slot"})
 
+_APP_LABEL = "Gemini" if sys.platform == "win32" else "Gemini.app"
+
 PREPARE_POOL_DISABLED_MSG = (
     "prepare_pool is disabled by default to preserve strict zero-popup mode. "
     "Enable plugin option allowPreparePool=true (or autoPrepareSlot=true) in Magpie, or run `"
@@ -34,7 +36,7 @@ PREPARE_POOL_DISABLED_MSG = (
 )
 
 RENAME_SLOT_DISABLED_MSG = (
-    "manage_pool(action='rename_slot') opens the Gemini.app sidebar menu and is disabled by default "
+    f"manage_pool(action='rename_slot') opens the {_APP_LABEL} sidebar menu and is disabled by default "
     "to preserve strict zero-popup mode. Enable plugin option allowPreparePool=true in Magpie, or run `"
     + format_cli_command("--json", "rename-slot", "--conv-id", "<conv_id>", "--name", "<new_name>")
     + "` manually."
@@ -360,6 +362,12 @@ async def execute_bridge_request(
         tool_name == "manage_pool" and str(args.get("action") or "").strip() == "rename_slot"
     )
     if daemon_client is None and needs_native_helper:
+        helper_label = "native Windows UIA helper" if sys.platform == "win32" else "native Swift AX helper"
+        toolchain_hint = (
+            "Ensure .NET Framework 4.8 (csc.exe) is available and retry."
+            if sys.platform == "win32"
+            else "Ensure Xcode Command Line Tools are installed (`xcode-select --install`) and retry."
+        )
         ax = AXClient(cfg)
         if not ax.is_invocation_binary_ready():
             spawn_info = ax.spawn_background_build()
@@ -369,7 +377,7 @@ async def execute_bridge_request(
                     "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
                     "building_native_helper": False,
                     "reason": spawn_info.get("reason") or "build_failed",
-                    "error": str(spawn_info.get("error") or "Failed to compile native Swift AX helper."),
+                    "error": str(spawn_info.get("error") or f"Failed to compile {helper_label}."),
                 }, True
             warmup_raw = float(os.environ.get("GEMINI_AGENT_BRIDGE_BUILD_WAIT_SEC", "35.0") or "35.0")
             warmup_cap = min(warmup_raw, max(0.2, _remaining_budget() - 10.0))
@@ -384,7 +392,7 @@ async def execute_bridge_request(
                         "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
                         "building_native_helper": False,
                         "reason": st.get("reason") or "compile_failed",
-                        "error": str(st.get("error") or "Failed to compile native Swift AX helper."),
+                        "error": str(st.get("error") or f"Failed to compile {helper_label}."),
                     }, True
                 if st and st.get("state") == "building" and st.get("process_alive") is False:
                     started_at = float(st.get("started_at") or st.get("updated_at") or 0.0)
@@ -395,8 +403,8 @@ async def execute_bridge_request(
                             "building_native_helper": False,
                             "reason": "build_process_exited",
                             "error": (
-                                "Background Swift AX helper compilation exited unexpectedly without producing a binary. "
-                                "Ensure Xcode Command Line Tools are installed (`xcode-select --install`) and retry."
+                                f"Background {helper_label} compilation exited unexpectedly without producing a binary. "
+                                f"{toolchain_hint}"
                             ),
                         }, True
                 await asyncio.sleep(0.25)
@@ -408,7 +416,7 @@ async def execute_bridge_request(
                         "code": int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR),
                         "building_native_helper": False,
                         "reason": st_end.get("reason") or "compile_failed",
-                        "error": str(st_end.get("error") or "Failed to compile native Swift AX helper."),
+                        "error": str(st_end.get("error") or f"Failed to compile {helper_label}."),
                     }, True
                 return {
                     "ok": False,
@@ -416,8 +424,8 @@ async def execute_bridge_request(
                     "building_native_helper": True,
                     "retry_after_sec": 45,
                     "error": (
-                        "First-run Swift AX helper compilation is warming up in the background (~30-60s one-time build "
-                        "cached inside private state_dir 0700; subsequent calls take <1s) so this call stays under "
+                        f"First-run {helper_label} compilation is warming up in the background (one-time build "
+                        "cached inside private state_dir; subsequent calls take <1s) so this call stays under "
                         "Magpie's 55s ToolTimeout. Please retry in ~45s."
                     ),
                 }, True

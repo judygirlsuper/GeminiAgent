@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -295,7 +296,7 @@ class FakeAXClient:
 
 class TestSchedulerDaemonMcp(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ga-e2e-", dir="/tmp"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="ga-e2e-", dir=("/tmp" if sys.platform == "darwin" else None)))
         self.mount = self.tmp / "mount"
         self.proj = self.mount / "proj"
         self.state_dir = self.tmp / "state"

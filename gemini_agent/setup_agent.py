@@ -21,7 +21,12 @@ MANAGED_END = "# END gemini-agent managed block"
 def _mcp_command(agent_name: str = "") -> tuple[str, list[str], dict[str, str]]:
     python_bin = sys.executable or "/usr/bin/python3"
     args = ["-m", "gemini_agent.mcp_server"]
-    env = {"PYTHONPATH": str(PACKAGE_ROOT)}
+    env = {
+        "PYTHONPATH": str(PACKAGE_ROOT),
+        "PYTHONSAFEPATH": "1",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+    }
     if agent_name:
         env["GEMINI_AGENT_CALLER_ID"] = f"mcp_{agent_name}"
     return python_bin, args, env
@@ -113,7 +118,7 @@ def _upsert_codex_toml(path: Path, *, command: str, args: list[str], env: dict[s
         return {"ok": True, "path": str(path), "action": "would_upsert", "dry_run": True}
     bak = _backup_if_exists(path)
     if has_managed:
-        updated = block_re.sub("\n" + block, existing)
+        updated = block_re.sub(lambda _m: "\n" + block, existing)
     else:
         sep = "\n" if (existing and not existing.endswith("\n")) else ""
         updated = existing + sep + ("\n" if existing.strip() else "") + block

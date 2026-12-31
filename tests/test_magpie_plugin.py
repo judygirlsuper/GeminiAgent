@@ -173,7 +173,7 @@ console.log(JSON.stringify({ ok: true, tools: names }));
 
 class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ga-bridge-", dir=("/tmp" if os.path.isdir("/tmp") else None)))
+        self.tmp = Path(tempfile.mkdtemp(prefix="ga-bridge-", dir=("/tmp" if sys.platform == "darwin" else None)))
         self.mount = self.tmp / "mount"
         self.proj = self.mount / "proj"
         self.state_dir = self.tmp / "state"
@@ -290,16 +290,21 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pp_ok["ok"])
 
     def test_ax_client_compiles_strictly_inside_private_state_dir(self) -> None:
-        writable_pkg_bin = self.tmp / "writable_pkg" / "bin" / "gemini-agent-ax"
+        is_win = sys.platform == "win32"
+        bin_name = "gemini-agent-uia.exe" if is_win else "gemini-agent-ax"
+        writable_pkg_bin = self.tmp / "writable_pkg" / "bin" / bin_name
         writable_pkg_bin.parent.mkdir(parents=True)
-        expected_bin = self.cfg.state_dir / "bin" / "gemini-agent-ax"
+        expected_bin = self.cfg.state_dir / "bin" / bin_name
         expected_cache = self.cfg.state_dir / "swift-module-cache"
         captured_cmds: list[list[str]] = []
 
-        def _fake_swiftc(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        def _fake_compile(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
             captured_cmds.append(list(cmd))
-            out_idx = cmd.index("-o") + 1
-            Path(cmd[out_idx]).write_bytes(b"compiled-ok")
+            if is_win:
+                out_path = next(a[5:] for a in cmd if a.startswith("/out:"))
+            else:
+                out_path = cmd[cmd.index("-o") + 1]
+            Path(out_path).write_bytes(b"compiled-ok")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
@@ -307,22 +312,24 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(ax_client, "compute_native_source_digest", return_value="freshdigest1234"),
             mock.patch.object(ax_client, "_matches_host_arch", return_value=True),
             mock.patch.object(ax_client, "_is_quarantined", return_value=False),
-            mock.patch.object(shutil, "which", return_value="/usr/bin/swiftc"),
-            mock.patch.object(subprocess, "run", side_effect=_fake_swiftc),
+            mock.patch.object(ax_client, "resolve_working_swiftc", return_value=(r"C:\fake\csc.exe" if is_win else "/usr/bin/swiftc")),
+            mock.patch.object(subprocess, "run", side_effect=_fake_compile),
         ):
             client = ax_client.AXClient(self.cfg)
             built = client.ensure_binary()
             self.assertEqual(built, expected_bin)
             self.assertFalse(writable_pkg_bin.exists(), "must never write binary into package directory")
             self.assertTrue(expected_bin.is_file())
-            self.assertEqual(os.stat(expected_bin.parent).st_mode & 0o777, 0o700)
-            self.assertEqual(os.stat(expected_cache).st_mode & 0o777, 0o700)
+            if not is_win:
+                self.assertEqual(os.stat(expected_bin.parent).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(expected_cache).st_mode & 0o777, 0o700)
 
             self.assertEqual(len(captured_cmds), 1)
-            cache_idx = captured_cmds[0].index("-module-cache-path") + 1
-            self.assertEqual(Path(captured_cmds[0][cache_idx]), expected_cache)
+            if not is_win:
+                cache_idx = captured_cmds[0].index("-module-cache-path") + 1
+                self.assertEqual(Path(captured_cmds[0][cache_idx]), expected_cache)
 
-            # 二次调用命中 state_dir 缓存，不重复调用 swiftc
+            # 二次调用命中 state_dir 缓存，不重复调用编译器
             built2 = client.ensure_binary()
             self.assertEqual(built2, expected_bin)
             self.assertEqual(len(captured_cmds), 1)
@@ -345,16 +352,17 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
 
         st_empty = await mcp._call_tool("status", {"all": True})
         self.assertFalse(st_empty["isError"])
+        ep_path = fresh_cfg.daemon_endpoint_path if sys.platform == "win32" else fresh_cfg.socket_path
         self.assertEqual(json.loads(st_empty["content"][0]["text"])["tasks"], [])
-        self.assertFalse(fresh_cfg.socket_path.exists(), "status must not spawn persistent daemon")
+        self.assertFalse(ep_path.exists(), "status must not spawn persistent daemon")
 
         gt_miss = await mcp._call_tool("get_task", {"task_id": "task_nonexistent"})
         self.assertTrue(gt_miss["isError"])
-        self.assertFalse(fresh_cfg.socket_path.exists(), "get_task must not spawn persistent daemon")
+        self.assertFalse(ep_path.exists(), "get_task must not spawn persistent daemon")
 
         gr_miss = await mcp._call_tool("get_result", {"task_id": "task_nonexistent"})
         self.assertTrue(gr_miss["isError"])
-        self.assertFalse(fresh_cfg.socket_path.exists(), "get_result must not spawn persistent daemon")
+        self.assertFalse(ep_path.exists(), "get_result must not spawn persistent daemon")
 
         # 写入 2 个槽位（1 个 available、1 个 quarantined），验证无 Daemon 时 capabilities 仍只读返回槽位池概要
         from gemini_agent.models import SlotState
@@ -394,9 +402,9 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             by_cid = {s["conv_id"]: s for s in doc["slots_summary"]}
             self.assertEqual(by_cid["sidebar.conversation.c_slot_ok_1"]["display_name"], "[GA] proj")
             self.assertEqual(by_cid["sidebar.conversation.c_slot_bad_2"]["quarantine_reason"], "stop_timeout")
-            self.assertFalse(fresh_cfg.socket_path.exists(), "capabilities must not spawn persistent daemon")
+            self.assertFalse(ep_path.exists(), "capabilities must not spawn persistent daemon")
 
-        # 验证报错提示中附带的 CLI 命令自动包含动态 PYTHONPATH 且包含 python3 -m gemini_agent.cli
+        # 验证报错提示中附带的 CLI 命令自动包含动态 PYTHONPATH 且包含 -m gemini_agent.cli
         no_slot_proj = self.mount / "empty_proj"
         no_slot_proj.mkdir()
         sub_no_slot = await self.client.call(
@@ -406,12 +414,20 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(sub_no_slot["ok"])
         self.assertIn("PYTHONPATH=", sub_no_slot["error"])
-        self.assertIn("python3 -m gemini_agent.cli", sub_no_slot["error"])
+        self.assertIn("-m gemini_agent.cli", sub_no_slot["error"])
+        if sys.platform == "win32":
+            self.assertIn("$env:PYTHONPATH=", sub_no_slot["error"])
+        else:
+            self.assertIn("python3 -m gemini_agent.cli", sub_no_slot["error"])
         self.assertIn("allowPreparePool=true", sub_no_slot["error"])
 
         from gemini_agent.plugin_bridge import PREPARE_POOL_DISABLED_MSG
         self.assertIn("PYTHONPATH=", PREPARE_POOL_DISABLED_MSG)
-        self.assertIn("python3 -m gemini_agent.cli", PREPARE_POOL_DISABLED_MSG)
+        self.assertIn("-m gemini_agent.cli", PREPARE_POOL_DISABLED_MSG)
+        if sys.platform == "win32":
+            self.assertIn("$env:PYTHONPATH=", PREPARE_POOL_DISABLED_MSG)
+        else:
+            self.assertIn("python3 -m gemini_agent.cli", PREPARE_POOL_DISABLED_MSG)
 
         # 1.5) Daemon 未运行时 submit 若在预检阶段失败（如缺少辅助功能权限 / no_slots），绝不能拉起常驻守护进程，也不得入队虚假 queued 任务
         untrusted_ax = FakeAXClient(str(self.mount))
@@ -425,7 +441,7 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             body_u = json.loads(sub_untrusted["content"][0]["text"])
             self.assertEqual(body_u["code"], int(ExitCode.MISSING_ACCESSIBILITY))
             self.assertEqual(body_u["host_app"], "Magpie.app")
-            self.assertFalse(fresh_cfg.socket_path.exists(), "failed submit preflight must not spawn daemon")
+            self.assertFalse(ep_path.exists(), "failed submit preflight must not spawn daemon")
 
         with mock.patch("gemini_agent.ax_client.AXClient", return_value=fake_ax):
             sub_noslot = await mcp._call_tool("submit", {"dir": str(no_slot_proj), "brief_text": "check"})
@@ -433,7 +449,7 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             body_ns = json.loads(sub_noslot["content"][0]["text"])
             self.assertEqual(body_ns["code"], int(ExitCode.UNMOUNTED_OR_NO_SLOT))
             self.assertEqual(body_ns["slot_status"], "no_slots")
-            self.assertFalse(fresh_cfg.socket_path.exists(), "no_slots preflight must not spawn daemon")
+            self.assertFalse(ep_path.exists(), "no_slots preflight must not spawn daemon")
 
         # 1.6) status(all=false) 无活动任务时附带 recent_terminal_tasks
         with ro_store._write_tx() as conn:
@@ -454,25 +470,25 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body_sr["recent_terminal_tasks"][0]["task_id"], "task_recent_fail_1")
         self.assertEqual(body_sr["recent_terminal_tasks"][0]["exit_code"], 10)
 
-        # 2) Daemon 启动后无活跃任务满 daemon_idle_timeout_sec 自动优雅退出并清理 socket
+        # 2) Daemon 启动后无活跃任务满 daemon_idle_timeout_sec 自动优雅退出并清理端点文件
         idle_sched = TaskScheduler(fresh_cfg, ax_client=fake_ax)  # type: ignore[arg-type]
         idle_daemon = SupervisorDaemon(fresh_cfg, scheduler=idle_sched)
         serve_task = asyncio.create_task(idle_daemon.serve_forever())
         try:
             for _ in range(30):
-                if fresh_cfg.socket_path.exists():
+                if ep_path.exists():
                     break
                 await asyncio.sleep(0.02)
-            self.assertTrue(fresh_cfg.socket_path.exists())
+            self.assertTrue(ep_path.exists())
             await asyncio.wait_for(serve_task, timeout=2.5)
-            self.assertFalse(fresh_cfg.socket_path.exists())
+            self.assertFalse(ep_path.exists())
         finally:
             if not serve_task.done():
                 await idle_daemon.stop()
                 serve_task.cancel()
 
     async def test_cold_build_missing_swiftc_and_compile_error_fail_fast(self) -> None:
-        """缺少 swiftc 或后台编译报错时必须毫秒级返回真实错误，绝不傻等 35s 谎报仍在编译。"""
+        """缺少原生编译器或后台编译报错时必须毫秒级返回真实错误，绝不傻等 35s 谎报仍在编译。"""
         cold_state = self.tmp / "cold_build_fail_state"
         cold_cfg = AgentConfig(
             state_dir=cold_state,
@@ -483,7 +499,7 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
             local_mcp_store=self.tmp / "missing_local_mcp.store",
         )
         t0 = asyncio.get_running_loop().time()
-        with mock.patch.object(shutil, "which", return_value=None):
+        with mock.patch.object(ax_client, "resolve_working_swiftc", return_value=None):
             payload, is_err = await execute_bridge_request(
                 {"tool": "capabilities", "arguments": {}, "caller_id": "claude"},
                 config=cold_cfg,
@@ -493,7 +509,7 @@ class TestMagpiePluginBridgeAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["code"], int(ExitCode.HELPER_BUILD_OR_EXEC_ERROR))
         self.assertEqual(payload["reason"], "missing_swiftc")
         self.assertFalse(payload["building_native_helper"])
-        self.assertIn("xcode-select --install", payload["error"])
+        self.assertIn("csc.exe" if sys.platform == "win32" else "xcode-select --install", payload["error"])
         self.assertLess(elapsed, 3.0)
 
         # 模拟后台编译异步写入 failed 状态，轮询循环立即中止并透出真实编译错误

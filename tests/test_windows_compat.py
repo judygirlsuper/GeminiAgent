@@ -1848,6 +1848,105 @@ class FakePy {{
 
         asyncio.run(_check_immediate_abort_windows())
 
+    def test_round5_codex_toml_idempotency_account_failclosed_and_hidden_window_checklist(self) -> None:
+        from gemini_agent.mcp_server import build_capabilities_checklist
+        from gemini_agent.setup_agent import configure_agents
+
+        # 1) Idempotent re-run of setup-agent --agent all must keep Windows backslashes valid in Codex TOML
+        #    and inject UTF-8 / safe-path env vars
+        fake_home = self.tmp / "setup_home"
+        fake_home.mkdir()
+        r1 = configure_agents(["all"], home_dir=fake_home)
+        self.assertTrue(r1["ok"], msg=str(r1))
+        r2 = configure_agents(["all"], home_dir=fake_home)
+        self.assertTrue(r2["ok"], msg=str(r2))
+        codex_toml = fake_home / ".codex" / "config.toml"
+        self.assertTrue(tomllib is not None)
+        assert tomllib is not None
+        parsed = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
+        srv = parsed["mcp_servers"]["gemini-agent"]
+        self.assertEqual(srv["env"]["PYTHONSAFEPATH"], "1")
+        self.assertEqual(srv["env"]["PYTHONUTF8"], "1")
+        self.assertEqual(srv["env"]["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(srv["env"]["GEMINI_AGENT_CALLER_ID"], "mcp_codex")
+
+        # 2) Native resolve-mount fails closed when account_config exists but is empty/malformed,
+        #    and returns single_account_verified only when account_config is genuinely absent
+        helper_exe = AXClient(AgentConfig(state_dir=self.tmp / "r5_bin_state")).ensure_invocation_binary()
+        cf_json = self.tmp / "cf_single.json"
+        cf_json.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "accounts": {
+                        "k1": {
+                            "userAlias": "user1",
+                            "mounted": [str(self.mount_dir)],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad_acct_cfg = self.tmp / "bad_account_config"
+        bad_acct_cfg.write_bytes(b"\xff\xff\xff")
+        base_env = os.environ.copy()
+        base_env["GEMINI_AGENT_USER_ALIAS"] = ""
+        base_env["GEMINI_AGENT_CONNECTED_FOLDERS_JSON"] = str(cf_json)
+
+        env_bad = dict(base_env)
+        env_bad["GEMINI_AGENT_ACCOUNT_CONFIG"] = str(bad_acct_cfg)
+        res_bad = subprocess.run(
+            [str(helper_exe), "resolve-mount", "--dir", str(self.proj_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            env=env_bad,
+        )
+        self.assertEqual(res_bad.returncode, int(ExitCode.ACCOUNT_AMBIGUOUS), msg=res_bad.stdout)
+        body_bad = json.loads(res_bad.stdout.strip())
+        self.assertEqual(body_bad["account_state"], "ambiguous_or_missing")
+
+        missing_acct_cfg = self.tmp / "nonexistent_account_config"
+        env_miss = dict(base_env)
+        env_miss["GEMINI_AGENT_ACCOUNT_CONFIG"] = str(missing_acct_cfg)
+        res_miss = subprocess.run(
+            [str(helper_exe), "resolve-mount", "--dir", str(self.proj_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            env=env_miss,
+        )
+        self.assertEqual(res_miss.returncode, 0, msg=res_miss.stdout)
+        body_miss = json.loads(res_miss.stdout.strip())
+        self.assertEqual(body_miss["account_state"], "single_account_verified")
+
+        # 3) Hidden/minimized main window must NOT emit misleading "Expand the left sidebar" guidance
+        ck_hidden = build_capabilities_checklist(
+            {
+                "sqlite": {"ok": True},
+                "swiftc": {"ok": True},
+                "ax_helper": {
+                    "ok": True,
+                    "trusted": True,
+                    "gemini_installed": True,
+                    "gemini_running": True,
+                    "main_window_available": False,
+                    "sidebar_visible": False,
+                    "account_state": "resolved",
+                    "connected_folders": [str(self.mount_dir)],
+                },
+            },
+            {"circuit_open": False},
+        )
+        self.assertFalse(ck_hidden["ready"])
+        self.assertEqual(ck_hidden["checks"]["gemini_app"], "no_main_window")
+        self.assertEqual(ck_hidden["checks"]["sidebar"], "unknown")
+        self.assertTrue(any("Restore the Gemini main window" in s for s in ck_hidden["next_steps"]))
+        self.assertFalse(any("Expand the left sidebar" in s for s in ck_hidden["next_steps"]))
+
 
 if __name__ == "__main__":
     unittest.main()

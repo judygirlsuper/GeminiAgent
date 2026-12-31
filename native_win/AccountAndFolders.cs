@@ -69,7 +69,65 @@ namespace GeminiAgentUia
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
         private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private const int MAX_METADATA_FILE_BYTES = 16 * 1024 * 1024;
         private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        private static byte[] ReadRegularFileBytesShared(string path, out bool notFound, out string err)
+        {
+            notFound = false;
+            err = null;
+            uint attrs = GetFileAttributesW(path);
+            if (attrs == INVALID_FILE_ATTRIBUTES)
+            {
+                int werr = Marshal.GetLastWin32Error();
+                if (werr == ERROR_FILE_NOT_FOUND || werr == ERROR_PATH_NOT_FOUND)
+                {
+                    notFound = true;
+                    return null;
+                }
+                err = string.Format("Win32 attribute check failed (winerr={0})", werr);
+                return null;
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            {
+                err = "Metadata path is a reparse point or directory.";
+                return null;
+            }
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length > MAX_METADATA_FILE_BYTES)
+                    {
+                        err = string.Format("Metadata file exceeds {0} bytes.", MAX_METADATA_FILE_BYTES);
+                        return null;
+                    }
+                    int total = (int)fs.Length;
+                    byte[] buf = new byte[total];
+                    int read = 0;
+                    while (read < total)
+                    {
+                        int n = fs.Read(buf, read, total - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    if (read != total)
+                    {
+                        byte[] trimmed = new byte[read];
+                        Buffer.BlockCopy(buf, 0, trimmed, 0, read);
+                        return trimmed;
+                    }
+                    return buf;
+                }
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return null;
+            }
+        }
 
         public static string CanonicalPath(string raw)
         {
@@ -308,6 +366,11 @@ namespace GeminiAgentUia
                 string trimmed = custom.Trim();
                 return trimmed.Length == 0 ? null : CanonicalPath(trimmed);
             }
+            string customJson = Environment.GetEnvironmentVariable("GEMINI_AGENT_CONNECTED_FOLDERS_JSON");
+            if (!string.IsNullOrEmpty(customJson) && customJson.Trim().Length > 0)
+            {
+                return null;
+            }
             return AppPaths.DefaultAccountConfigPath();
         }
 
@@ -332,22 +395,37 @@ namespace GeminiAgentUia
             else
             {
                 string cfgPath = AccountConfigPath();
-                if (!string.IsNullOrEmpty(cfgPath) && File.Exists(cfgPath))
+                if (!string.IsNullOrEmpty(cfgPath))
                 {
-                    try
+                    bool cfgNotFound;
+                    string cfgReadErr;
+                    byte[] cfgData = ReadRegularFileBytesShared(cfgPath, out cfgNotFound, out cfgReadErr);
+                    if (!cfgNotFound)
                     {
-                        byte[] data = File.ReadAllBytes(cfgPath);
-                        parsedAlias = ParseActiveUserAliasFromAccountConfigData(data);
-                    }
-                    catch
-                    {
-                        parsedAlias = null;
+                        if (cfgReadErr != null)
+                        {
+                            AccountFolderContext cfgErrCtx = new AccountFolderContext();
+                            cfgErrCtx.state = AccountStateNames.AmbiguousOrMissing;
+                            cfgErrCtx.error = "Unable to read Gemini account_config: " + cfgReadErr;
+                            return cfgErrCtx;
+                        }
+                        parsedAlias = ParseActiveUserAliasFromAccountConfigData(cfgData);
+                        if (string.IsNullOrEmpty(parsedAlias))
+                        {
+                            AccountFolderContext cfgBadCtx = new AccountFolderContext();
+                            cfgBadCtx.state = AccountStateNames.AmbiguousOrMissing;
+                            cfgBadCtx.error = "Gemini account_config is present but contains no valid active_user_alias (signed out or malformed); refusing single-account fallback.";
+                            return cfgBadCtx;
+                        }
                     }
                 }
             }
 
             string jsonPath = ConnectedFoldersJsonPath();
-            if (!File.Exists(jsonPath))
+            bool jsonNotFound;
+            string jsonReadErr;
+            byte[] jsonBytes = ReadRegularFileBytesShared(jsonPath, out jsonNotFound, out jsonReadErr);
+            if (jsonNotFound)
             {
                 if (!string.IsNullOrEmpty(parsedAlias))
                 {
@@ -361,10 +439,17 @@ namespace GeminiAgentUia
                 errCtx.error = "Unable to read Gemini connected_folders.json or active account_config; refusing dispatch without cross-account fallback.";
                 return errCtx;
             }
+            if (jsonReadErr != null)
+            {
+                AccountFolderContext readErrCtx = new AccountFolderContext();
+                readErrCtx.state = AccountStateNames.AmbiguousOrMissing;
+                readErrCtx.error = "Unable to read connected_folders.json: " + jsonReadErr;
+                return readErrCtx;
+            }
 
             try
             {
-                string rawJson = File.ReadAllText(jsonPath, Encoding.UTF8);
+                string rawJson = new UTF8Encoding(false, true).GetString(jsonBytes);
                 return ParseConnectedFoldersJson(rawJson, parsedAlias);
             }
             catch (Exception ex)

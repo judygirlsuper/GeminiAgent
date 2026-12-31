@@ -67,7 +67,7 @@ _MACOS_TOOLCHAIN_SWIFTC_CANDIDATES = (
 
 def resolve_working_csc() -> Optional[str]:
     """解析 Windows 系统自带 .NET Framework 4.8 C# 编译器 (csc.exe)。"""
-    if not IS_WINDOWS:
+    if sys.platform != "win32":
         return None
     sys_root = os.environ.get("SystemRoot", r"C:\Windows")
     candidates = [
@@ -82,12 +82,12 @@ def resolve_working_csc() -> Optional[str]:
 
 def resolve_working_swiftc() -> Optional[str]:
     """解析真正可用的原生编译器（Windows 返回 csc.exe；macOS 返回 swiftc 并避开 xcselect 占位桩）。"""
-    if IS_WINDOWS:
+    if sys.platform == "win32":
         return resolve_working_csc()
     swiftc = shutil.which("swiftc")
     if not swiftc:
         return None
-    if sys.platform != "darwin" or os.path.normpath(swiftc) != "/usr/bin/swiftc":
+    if sys.platform != "darwin" or os.path.normpath(swiftc).replace("\\", "/") != "/usr/bin/swiftc":
         return swiftc
     dev_dir = os.environ.get("DEVELOPER_DIR", "").strip()
     if dev_dir:
